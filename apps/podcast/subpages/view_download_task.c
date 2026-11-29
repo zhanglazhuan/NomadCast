@@ -132,7 +132,26 @@ static void dl_refresh_progress_cb(lv_timer_t* t) {
 
 static void on_confirm_sheet_delete(lv_event_t* e) {
     DownloadTaskPageCtx* ctx = lv_event_get_user_data(e);
-    if (ctx) ctx->confirm_sheet = NULL;
+    /* The overlay is a child of the page screen, so during screen teardown this
+     * fires AFTER on_dl_page_delete has already freed ctx (LVGL deletes parents
+     * before children). Guard with s_active_dl_page == ctx so we only null the
+     * pointer for a sheet whose page is still live (backdrop-click / cancel /
+     * confirm), never writing to freed memory. */
+    if (ctx && s_active_dl_page == ctx) ctx->confirm_sheet = NULL;
+}
+
+/* Free the page ctx + checkbox arrays when the screen is deleted.  The screen
+ * is always async-deleted on navigation (rebuild and pop alike), so this runs
+ * exactly once per page exit.  s_active_dl_page is cleared only when it still
+ * points at *this* ctx — on a rebuild the singleton has already been repointed
+ * to the new page, and clearing it here would clobber the live page. */
+static void on_dl_page_delete(lv_event_t* e) {
+    DownloadTaskPageCtx* ctx = lv_event_get_user_data(e);
+    if (!ctx) return;
+    if (s_active_dl_page == ctx) s_active_dl_page = NULL;
+    free(ctx->task_checked);
+    free(ctx->task_cbs);
+    free(ctx);
 }
 
 static void on_sheet_cancel(lv_event_t* e) {
@@ -740,6 +759,10 @@ static lv_obj_t* build_download_task_page(struct PodcastApp* app, void* user_dat
         ctx->task_cbs = malloc(sizeof(lv_obj_t*) * count);
         memset(ctx->task_cbs, 0, sizeof(lv_obj_t*) * count);
     }
+
+    /* ctx's lifetime is tied to the screen: on_dl_page_delete frees ctx and the
+     * checkbox arrays exactly once when the screen is async-deleted. */
+    lv_obj_add_event_cb(page.screen, on_dl_page_delete, LV_EVENT_DELETE, ctx);
 
     /* 统计卡片 */
     build_stats_card(page.container, app, ctx);

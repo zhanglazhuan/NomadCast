@@ -362,12 +362,31 @@ void alarm_service_set(int i, int h, int m, bool en, uint8_t repeat, uint8_t wee
     s_alarms[i].enabled = en;
     s_alarms[i].repeat = repeat;
     s_alarms[i].weekdays = weekdays;
+
+    /* Editing or disabling the snoozed alarm cancels its pending snooze —
+     * otherwise the old schedule would still ring five minutes later. */
+    if (i == s_ringing_index) {
+        s_snooze_until = 0;
+        s_ringing_index = -1;
+    }
+
     recompute();
 }
 
 void alarm_service_remove(int i)
 {
     if (i < 0 || i >= s_count) return;
+
+    /* Keep the snooze state consistent with the shifting indices: removing the
+     * snoozed alarm cancels the snooze; removing one before it shifts the
+     * snoozed alarm's index down by one. */
+    if (s_ringing_index == i) {
+        s_snooze_until = 0;
+        s_ringing_index = -1;
+    } else if (s_ringing_index > i) {
+        s_ringing_index--;
+    }
+
     for (int j = i; j < s_count - 1; j++) s_alarms[j] = s_alarms[j + 1];
     s_count--;
     recompute();
@@ -404,7 +423,13 @@ void alarm_service_process(void)
     if (s_snooze_until != 0) {
         if (now < s_snooze_until) return;
         s_snooze_until = 0;
-        alarm_service_ring(s_ringing_index);
+        int idx = s_ringing_index;
+        s_ringing_index = -1;
+        if (idx >= 0 && idx < s_count) {
+            alarm_service_ring(idx);
+        } else {
+            s_next_fire = compute_next_fire();
+        }
         return;
     }
 

@@ -57,6 +57,11 @@ typedef struct {
     lv_bottom_sheet_t *confirm_sheet;   /* Delete-confirmation popup */
 } ChannelPageCtx;
 
+/* Live channel-page ctx — used to guard the confirm/sort sheet DELETE handlers
+ * against writing to a ctx already freed by channel_ctx_cleanup (LVGL deletes
+ * the screen, and thus frees ctx, before deleting its child overlays). */
+static ChannelPageCtx *s_active_channel_page = NULL;
+
 static void format_duration(int sec, char *buf, int sz) {
     snprintf(buf, sz, "%d:%02d", sec / 60, sec % 60);
 }
@@ -427,7 +432,10 @@ static int count_checked(ChannelPageCtx *ctx) {
 
 static void on_confirm_sheet_delete(lv_event_t *e) {
     ChannelPageCtx *ctx = lv_event_get_user_data(e);
-    if (ctx) ctx->confirm_sheet = NULL;
+    /* The overlay is a child of the page screen; on teardown this fires after
+     * channel_ctx_cleanup has freed ctx.  Only null the pointer when the sheet's
+     * page is still the live one (backdrop-click / cancel / confirm). */
+    if (ctx && s_active_channel_page == ctx) ctx->confirm_sheet = NULL;
 }
 
 static void on_delete_cancel(lv_event_t *e) {
@@ -779,7 +787,8 @@ static void local_backfill_if_needed(ChannelPageCtx *ctx) {
 /* Sort-options popup — replaces the channel-info "i" button on local channels. */
 static void on_sort_sheet_delete(lv_event_t *e) {
     ChannelPageCtx *ctx = lv_event_get_user_data(e);
-    if (ctx) ctx->sort_sheet = NULL;
+    /* Same guard as on_confirm_sheet_delete — never touch a freed ctx. */
+    if (ctx && s_active_channel_page == ctx) ctx->sort_sheet = NULL;
 }
 
 static void on_sort_option_clicked(lv_event_t *e) {
@@ -897,6 +906,10 @@ static lv_obj_t *build_action_bar(lv_obj_t *parent, ChannelPageCtx *ctx, int cha
 static void channel_ctx_cleanup(lv_event_t *e) {
     ChannelPageCtx *ctx = lv_event_get_user_data(e);
     if (!ctx) return;
+    /* Clear the singleton before freeing so the sheet DELETE handlers (which
+     * run after this, parent-before-child) never touch freed memory. Guarded by
+     * `== ctx` so a rebuild that already repointed it to the new page is kept. */
+    if (s_active_channel_page == ctx) s_active_channel_page = NULL;
     if (ctx->poll_timer) { lv_timer_del(ctx->poll_timer); ctx->poll_timer = NULL; }
     if (ctx->track_checked) { free(ctx->track_checked); ctx->track_checked = NULL; }
     if (ctx->track_cbs) { free(ctx->track_cbs); ctx->track_cbs = NULL; }
@@ -942,6 +955,7 @@ static lv_obj_t *build_channel_page(struct PodcastApp *app, void *user_data) {
     ctx->cur_page = 0;
     ctx->total_pages = 1;
     ctx->is_local = (channel && channel->downloaded);
+    s_active_channel_page = ctx;
     lv_obj_add_event_cb(page.screen, channel_ctx_cleanup, LV_EVENT_DELETE, ctx);
 
     /* Right header slot — the local (downloaded) channel gets a sort button in
