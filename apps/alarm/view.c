@@ -19,6 +19,7 @@ void alarm_view_init(struct AlarmApp* app) {
 
     page_navigator_page_t* page_builders = (page_navigator_page_t*)malloc(
         sizeof(page_navigator_page_t) * ALARM_PAGE_ID_MAX);
+    if (!page_builders) { free(app->view); app->view = NULL; return; }
     memset(page_builders, 0, sizeof(page_navigator_page_t) * ALARM_PAGE_ID_MAX);
     page_navigator_init(&app->view->page_nav, page_builders, ALARM_PAGE_ID_MAX, app);
 
@@ -30,8 +31,8 @@ void alarm_view_init(struct AlarmApp* app) {
 
 void alarm_view_deinit(struct AlarmApp* app) {
     if (app->view) {
-        page_navigator_deinit(&app->view->page_nav);
         free(app->view->page_nav.registry);
+        page_navigator_deinit(&app->view->page_nav);
         free(app->view);
         app->view = NULL;
     }

@@ -9,6 +9,7 @@
 #include "view.h"
 #include "controller.h"
 #include "model.h"
+#include "audio_player.h"
 
 PlayerApp g_player_app;
 
@@ -19,13 +20,16 @@ static const char *TAG = "player_app";
 
 /* ---- Wrappers for app_manager ---- */
 
-static void player_app_start(lv_obj_t *root, lv_group_t *group)
+static bool player_app_start(lv_obj_t *root, lv_group_t *group)
 {
     (void)root; (void)group;
 
     player_model_init(&g_player_app);
+    if (!g_player_app.model) return false;
     player_controller_init(&g_player_app);
+    if (!g_player_app.controller) return false;
     player_view_init(&g_player_app);
+    if (!g_player_app.view) return false;
 
     g_player_app.controller->model = g_player_app.model;
     g_player_app.controller->view  = g_player_app.view;
@@ -34,14 +38,18 @@ static void player_app_start(lv_obj_t *root, lv_group_t *group)
     player_nav_replace(&g_player_app, PAGE_FILES);
 
     ESP_LOGI(TAG, "ready");
+    return true;
 }
 
-static void player_app_stop(void)
+static bool player_app_stop(void)
 {
+    if (!g_player_app.stopping) audio_player_stop();
+    g_player_app.stopping = true;
     player_controller_deinit(&g_player_app);
     player_view_deinit(&g_player_app);
     player_model_deinit(&g_player_app);
     memset(&g_player_app, 0, sizeof(PlayerApp));
+    return true;
 }
 
 static bool player_app_back(void)

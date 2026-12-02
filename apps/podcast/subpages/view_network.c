@@ -86,6 +86,7 @@ static void fetch_chart_trigger_cb(lv_timer_t* timer) {
 /* ── WiFi offline UI — "No network" + Open Settings button ─────────────── */
 
 static void deferred_open_settings(lv_timer_t* timer) {
+    if (app_manager_is_app_running()) return;
     launcher_open_app("Settings");
     lv_timer_del(timer);
 }

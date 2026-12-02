@@ -2,6 +2,17 @@
 
 This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
+## Current implementation notes
+
+The historical outline below predates the full firmware. For the current ownership,
+shutdown and persistence contracts, read [ARCHITECTURE_OPTIMIZATION.md](ARCHITECTURE_OPTIMIZATION.md).
+The active build includes the full podcast UI and ADF audio, uses CST836U touch,
+and places services in `system/`. Download history has no TTL: two checksummed
+JSON slots and tombstones replace single-file updates/deletion; completion is
+retained in each task rather than an SPSC ID ring. `system/wifi/wifi_hal.c` owns
+WiFi; runtime UI operations use its nonblocking API. App start/stop callbacks
+return `bool`; a false stop result means workers still own resources.
+
 ## Project Overview
 
 NomadCast — ESP32-S3 smart podcast player firmware for the **Leisound V1** board.
@@ -178,6 +189,7 @@ A download task exists in three related places. Understand the split before touc
 
 ## Key Patterns
 
+- **Module context names**: Module context structs use `<module>_ctx_t` and file-static instances use `s_<module>_ctx` (for example, `sleep_monitor_ctx_t` / `s_sleep_monitor_ctx`); include the app/page name when needed. Reserve `*_state_t` for actual state-machine types. Avoid generic `s_ctx` / `s_context` names. Local variables and parameters may use `ctx`.
 - **No ADF**: The `vendor/esp-adf/` and legacy C++ BSP components are excluded. All init is inline C/C++.
 - **Shared fonts/icons via `sys/uilv`**: All components `REQUIRES uilv` to avoid duplication.
 - **`printf` for cross-platform logging**: Works on both PC and ESP-IDF (USB Serial/JTAG).

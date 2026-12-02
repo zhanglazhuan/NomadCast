@@ -12,6 +12,7 @@ typedef struct PodcastApp {
     struct PodcastModel* model;
     struct PodcastView* view;
     struct PodcastController* controller;
+    bool stopping;
 } PodcastApp;
 
 extern PodcastApp g_podcast_app;

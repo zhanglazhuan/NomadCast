@@ -2,8 +2,9 @@
  * NomadCast — Sleep / Idle Monitor
  *
  * Tracks user inactivity (touch + keys). After a configurable timeout with no
- * input, blanks the display and disables touch sensing. Only the Power button
- * short-press wakes the device back up.
+ * input, blanks the display, disables LVGL touch and deep-sleeps the CST836U.
+ * Touch/gestures cannot wake it; the Power button restores the screen. System
+ * alarms and battery protection may also request wake explicitly.
  */
 
 #pragma once

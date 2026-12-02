@@ -39,6 +39,10 @@ typedef struct SettingsModel {
     int  scanned_count;
     bool wifi_scanning;
     bool wifi_scan_autoconnect;  // true: initial scan auto-connects; false: manual scan is list-only
+    bool wifi_scan_started;
+    bool wifi_connecting;
+    int wifi_next_credential;
+    char pending_password[64];
     bool pending_connect;
     char pending_ssid[32];
 
@@ -89,11 +93,13 @@ void settings_model_start_wifi_scan(struct SettingsApp* app);
  *  flag, WITHOUT blocking. The view renders "Scanning..." then a timer runs the
  *  actual scan via settings_model_start_wifi_scan(). */
 void settings_model_request_wifi_scan(struct SettingsApp* app);
+/** Nonblocking owner-task operation; copies credentials before returning. */
+bool settings_model_connect(struct SettingsApp *app, const char *ssid, const char *password,
+                            const uint8_t *bssid, uint8_t channel);
+bool settings_model_process(struct SettingsApp *app);
 
 /**
- * @brief Async scan + auto-connect (blocking ~1-15 s). Call from an LVGL timer
- *        so the UI stays responsive.  Updates model in place — caller should
- *        refresh the page afterwards via page_navigator_navigate_to().
+ * @brief Request scan + saved-credential connection; advanced by settings_model_process().
  */
 void settings_model_do_scan_and_connect(struct SettingsApp *app);
 
@@ -104,7 +110,7 @@ bool settings_model_get_and_clear_pending_connect(struct SettingsApp* app, char*
  * @brief Try to auto-connect to a network using saved credentials.
  *        If a saved password exists: connect. On success, bump recency.
  *        On failure, delete the saved credential.
- * @return true if connected successfully, false otherwise.
+ * @return true if a saved-credential connection was submitted, false otherwise.
  */
 bool settings_model_auto_connect(struct SettingsApp* app, const char *ssid);
 

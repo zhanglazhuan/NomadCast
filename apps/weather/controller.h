@@ -16,7 +16,7 @@ typedef struct WeatherController {
 } WeatherController;
 
 void weather_controller_init(struct WeatherApp* app);
-void weather_controller_deinit(struct WeatherApp* app);
+bool weather_controller_deinit(struct WeatherApp* app);
 
 /* IP locate if not yet located, otherwise just fetch the forecast. */
 void weather_controller_auto_refresh(struct WeatherApp* app);

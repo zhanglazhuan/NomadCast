@@ -107,26 +107,10 @@ static void on_show_pwd_changed(lv_event_t* e) {
 
 static void do_connect(ConnectCtx* ctx) {
     const char* pwd = lv_textarea_get_text(ctx->pwd_ta);
-    ESP_LOGI(TAG, "ssid='%s' pwd='%s'", ctx->ssid, pwd);
+    ESP_LOGI(TAG, "connecting to ssid='%s'", ctx->ssid);
 
-    // 调用 HAL 发起连接 (阻塞)。优先用扫描到的 BSSID+channel 直连，
-    // 绕过 esp_wifi_connect() 的内部扫描缓存竞态 (否则报 "No AP found")。
-    if (ctx->has_bssid) {
-        hal_wifi_connect_bssid(ctx->ssid, pwd, ctx->bssid, ctx->channel);
-    } else {
-        hal_wifi_connect(ctx->ssid, pwd);
-    }
-
-    // 检查结果，成功则保存密码
-    bool ok = false;
-    const char* err = NULL;
-    hal_wifi_get_connect_result(&ok, &err);
-    if (ok) {
-        wifi_cred_save(ctx->ssid, pwd);
-    }
-
-    // 连接结果写入 model, 供 WIFI 页面读取
-    settings_model_set_pending_connect(&g_settings_app, ctx->ssid);
+    if (!settings_model_connect(&g_settings_app, ctx->ssid, pwd,
+                                ctx->has_bssid ? ctx->bssid : NULL, ctx->channel)) return;
 
     // 返回 WIFI 页面
     page_navigator_navigate_pop(&g_settings_app.view->page_nav, &g_settings_app);
@@ -151,6 +135,7 @@ static void on_ta_ready(lv_event_t* e) {
 
 static lv_obj_t* build_wifi_connect_page(struct SettingsApp* app, void* user_data) {
     ConnectCtx* ctx = malloc(sizeof(ConnectCtx));
+    if (!ctx) return NULL;
     memset(ctx, 0, sizeof(ConnectCtx));
 
     /* 网络信息通过 user_data 传入 (page_navigator 会把它原样传给 builder);

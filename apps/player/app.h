@@ -11,6 +11,7 @@ typedef struct PlayerApp {
     struct PlayerModel* model;
     struct PlayerView* view;
     struct PlayerController* controller;
+    bool stopping;
 } PlayerApp;
 
 extern PlayerApp g_player_app;

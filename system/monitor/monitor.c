@@ -18,9 +18,9 @@ static const char *TAG = "monitor";
 typedef struct {
     int64_t over_start_us;
     bool alerted;
-} monitor_state_t;
+} monitor_ctx_t;
 
-static monitor_state_t s_monitor;
+static monitor_ctx_t s_monitor_ctx;
 
 /* 检测是否超阈,超阈持续 MONITOR_ALERT_DURATION_SEC 才记一次告警 */
 static void monitor_check_alert(int drm_pct, int ps_pct, size_t drm_free)
@@ -30,19 +30,19 @@ static void monitor_check_alert(int drm_pct, int ps_pct, size_t drm_free)
                 (drm_free <= MONITOR_DRAM_MIN_FREE_THRESHOLD);
 
     if (over) {
-        if (s_monitor.over_start_us == 0) {
-            s_monitor.over_start_us = esp_timer_get_time();
+        if (s_monitor_ctx.over_start_us == 0) {
+            s_monitor_ctx.over_start_us = esp_timer_get_time();
         }
-        int64_t elapsed_us = esp_timer_get_time() - s_monitor.over_start_us;
-        if (!s_monitor.alerted && elapsed_us >= (int64_t)MONITOR_ALERT_DURATION_SEC * 1000000LL) {
-            s_monitor.alerted = true;
+        int64_t elapsed_us = esp_timer_get_time() - s_monitor_ctx.over_start_us;
+        if (!s_monitor_ctx.alerted && elapsed_us >= (int64_t)MONITOR_ALERT_DURATION_SEC * 1000000LL) {
+            s_monitor_ctx.alerted = true;
             ESP_LOGW(TAG, "RESOURCE ALERT: DRAM=%d%% PSRAM=%d%% DRAM_free=%u B "
                      "(over threshold for >=%d s)",
                      drm_pct, ps_pct, (unsigned)drm_free, MONITOR_ALERT_DURATION_SEC);
         }
     } else {
-        s_monitor.over_start_us = 0;
-        s_monitor.alerted = false;
+        s_monitor_ctx.over_start_us = 0;
+        s_monitor_ctx.alerted = false;
     }
 }
 

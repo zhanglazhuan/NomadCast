@@ -45,9 +45,9 @@ typedef struct {
     int content_length;
     int bytes_written;
     int last_pct;
-} ota_state_t;
+} ota_ctx_t;
 
-static ota_state_t s_ota;
+static ota_ctx_t s_ota_ctx;
 
 static void on_ota_event(void *arg, esp_event_base_t event_base,
                          int32_t event_id, void *event_data)
@@ -58,8 +58,8 @@ static void on_ota_event(void *arg, esp_event_base_t event_base,
     switch (event_id) {
     case ESP_HTTPS_OTA_START:
         ESP_LOGI(TAG, "OTA started");
-        s_ota.bytes_written = 0;
-        s_ota.last_pct = -1;
+        s_ota_ctx.bytes_written = 0;
+        s_ota_ctx.last_pct = -1;
         break;
     case ESP_HTTPS_OTA_CONNECTED:
         ESP_LOGI(TAG, "Connected to server");
@@ -69,14 +69,14 @@ static void on_ota_event(void *arg, esp_event_base_t event_base,
         break;
     case ESP_HTTPS_OTA_WRITE_FLASH:
         /* event_data points to the cumulative bytes written so far */
-        s_ota.bytes_written = *(const int *)event_data;
-        if (s_ota.content_length > 0 && s_ota.progress_cb) {
-            int pct = (int)((s_ota.bytes_written * 100LL) / s_ota.content_length);
+        s_ota_ctx.bytes_written = *(const int *)event_data;
+        if (s_ota_ctx.content_length > 0 && s_ota_ctx.progress_cb) {
+            int pct = (int)((s_ota_ctx.bytes_written * 100LL) / s_ota_ctx.content_length);
             if (pct > 100) pct = 100;
             if (pct < 0)   pct = 0;
-            if (pct != s_ota.last_pct) {   /* only report on change — avoids log spam */
-                s_ota.last_pct = pct;
-                s_ota.progress_cb(pct, s_ota.progress_user_data);
+            if (pct != s_ota_ctx.last_pct) {   /* only report on change — avoids log spam */
+                s_ota_ctx.last_pct = pct;
+                s_ota_ctx.progress_cb(pct, s_ota_ctx.progress_user_data);
             }
         }
         break;
@@ -85,7 +85,7 @@ static void on_ota_event(void *arg, esp_event_base_t event_base,
         break;
     case ESP_HTTPS_OTA_FINISH:
         ESP_LOGI(TAG, "OTA finished");
-        if (s_ota.progress_cb) s_ota.progress_cb(100, s_ota.progress_user_data);
+        if (s_ota_ctx.progress_cb) s_ota_ctx.progress_cb(100, s_ota_ctx.progress_user_data);
         break;
     case ESP_HTTPS_OTA_ABORT:
         ESP_LOGE(TAG, "OTA aborted");
@@ -252,9 +252,9 @@ bool ota_perform(const char *firmware_url, ota_progress_cb_t progress_cb, void *
 {
     if (!firmware_url) return false;
 
-    s_ota.progress_cb = progress_cb;
-    s_ota.progress_user_data = user_data;
-    s_ota.content_length = 0;
+    s_ota_ctx.progress_cb = progress_cb;
+    s_ota_ctx.progress_user_data = user_data;
+    s_ota_ctx.content_length = 0;
 
     ESP_LOGI(TAG, "Starting OTA from: %s", firmware_url);
 
@@ -267,15 +267,15 @@ bool ota_perform(const char *firmware_url, ota_progress_cb_t progress_cb, void *
     esp_http_client_handle_t head = esp_http_client_init(&head_cfg);
     if (!head) {
         ESP_LOGE(TAG, "HEAD init failed — invalid URL?");
-        s_ota.progress_cb = NULL;
+        s_ota_ctx.progress_cb = NULL;
         return false;
     }
     esp_http_client_set_method(head, HTTP_METHOD_HEAD);
     ota_set_device_id(head);
     esp_err_t err = esp_http_client_perform(head);
     if (err == ESP_OK) {
-        s_ota.content_length = esp_http_client_get_content_length(head);
-        ESP_LOGI(TAG, "Firmware size: %d bytes", s_ota.content_length);
+        s_ota_ctx.content_length = esp_http_client_get_content_length(head);
+        ESP_LOGI(TAG, "Firmware size: %d bytes", s_ota_ctx.content_length);
     }
     esp_http_client_cleanup(head);
 
@@ -292,12 +292,12 @@ bool ota_perform(const char *firmware_url, ota_progress_cb_t progress_cb, void *
     err = esp_https_ota(&ota_cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA failed: %s", esp_err_to_name(err));
-        s_ota.progress_cb = NULL;
+        s_ota_ctx.progress_cb = NULL;
         return false;
     }
 
     ESP_LOGI(TAG, "OTA complete — reboot to apply");
-    s_ota.progress_cb = NULL;
+    s_ota_ctx.progress_cb = NULL;
     return true;
 }
 

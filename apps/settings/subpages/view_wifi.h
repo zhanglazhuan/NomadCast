@@ -7,4 +7,6 @@ struct SettingsApp;
 
 void settings_view_wifi_init_registry(struct SettingsApp* app);
 
+void settings_view_wifi_refresh(void);
+
 #endif // SETTINGS_VIEW_WIFI_H

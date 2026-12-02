@@ -25,5 +25,5 @@ idf_component_register(
         "subpages/view_tab_bar.c"
         "lv_channel_card.c"
     INCLUDE_DIRS "."
-    REQUIRES lvgl app_manager launcher uilv flash_store events lang esp_http_client mbedtls audio_player fatfs sleep_monitor esp_wifi json
+    REQUIRES wifi lvgl app_manager launcher uilv flash_store events lang esp_http_client mbedtls audio_player fatfs sleep_monitor esp_wifi json
 )

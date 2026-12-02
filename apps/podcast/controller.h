@@ -51,7 +51,7 @@ typedef struct PodcastController {
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
 void podcast_controller_init(struct PodcastApp *app);
-void podcast_controller_deinit(struct PodcastApp *app);
+bool podcast_controller_deinit(struct PodcastApp *app);
 
 /* ── Network Content ─────────────────────────────────────────────────────── */
 
@@ -174,7 +174,7 @@ bool podcast_controller_episode_playable(struct PodcastApp *app, int eid);
 bool podcast_controller_is_downloaded(struct PodcastApp *app, int eid);
 
 /** Toggle play/pause of the current episode (true ADF pause/resume). No-op if
- *  no episode is loaded. Safe to call off the LVGL thread. */
+ *  no episode is loaded. Call on the LVGL owner task. */
 void podcast_controller_toggle_play_pause(struct PodcastApp *app);
 
 /* ── Download ────────────────────────────────────────────────────────────── */

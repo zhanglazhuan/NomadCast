@@ -82,6 +82,9 @@ static void on_app_event(app_event_t event, const void *data)
     case APP_EVENT_ARTWORK_READY:
     case APP_EVENT_COUNTRY_CHANGED:
     case APP_EVENT_RADIO_UPDATED:
+    case APP_EVENT_COUNT: /* enum sentinel, carries no status-bar update */
+    case APP_EVENT_BATTERY_LOW:
+    case APP_EVENT_BATTERY_CRITICAL:
         /* Podcast artwork / region change / radio refresh — no reaction. */
         break;
     }

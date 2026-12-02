@@ -33,6 +33,7 @@ extern "C" {
 #include "app.h"
 #include "view.h"       /* SETTINGS_PAGE_* + PAGE_NAVIGATE_TO */
 #include "lv_page.h"    /* Page, lv_page_create */
+#include "lv_bottom_sheet.h"
 #include "page_navigator.h"
 #include "input.h"      /* input_init, input_event_t */
 #include "app_event.h"  /* app_event_fire, APP_EVENT_KEY_PLAY_PAUSE */
@@ -47,6 +48,7 @@ extern "C" {
 #include "touch_controller.h"
 #include "display_controller.h"
 #include "usb_storage.h"
+#include "sd_access_guard.h"
 #include "nomadcast.h"
 #include "hal.h"
 #include "wifi_cred.h"
@@ -97,44 +99,6 @@ extern "C" { const lv_font_t *g_cjk_font = &s_font_harmony_with_fb; }
 #define SPI_HOST_ID     SPI2_HOST
 #define SPI_FREQ_HZ     (60 * 1000 * 1000)
 
-/* ---- Display (ST7789 via SPI2, esp_lcd) — proven from t_ui ---- */
-static esp_lcd_panel_handle_t display_init(void)
-{
-    spi_bus_config_t spi_cfg = {
-        .mosi_io_num = PIN_SPI_MOSI, .miso_io_num = PIN_SPI_MISO,
-        .sclk_io_num = PIN_SPI_SCK, .quadwp_io_num = -1, .quadhd_io_num = -1,
-        .data4_io_num = -1, .data5_io_num = -1,
-        .data6_io_num = -1, .data7_io_num = -1,
-        .max_transfer_sz = LCD_W * 40 * 2,  /* match flush buffer height */
-        .flags = 0, .isr_cpu_id = ESP_INTR_CPU_AFFINITY_AUTO, .intr_flags = 0,
-    };
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI_HOST_ID, &spi_cfg, SPI_DMA_CH_AUTO));
-
-    esp_lcd_panel_io_spi_config_t io_cfg = {
-        .cs_gpio_num = PIN_LCD_CS, .dc_gpio_num = PIN_LCD_DC,
-        .spi_mode = 0, .pclk_hz = SPI_FREQ_HZ, .trans_queue_depth = 10,
-        .on_color_trans_done = NULL, .user_ctx = NULL,
-        .lcd_cmd_bits = 8, .lcd_param_bits = 8,
-        .flags = {},
-    };
-    esp_lcd_panel_io_handle_t io = NULL;
-    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI_HOST_ID, &io_cfg, &io));
-
-    esp_lcd_panel_dev_config_t panel_cfg = {
-        .reset_gpio_num = GPIO_NUM_NC, .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
-        .data_endian = LCD_RGB_DATA_ENDIAN_BIG,
-        .bits_per_pixel = 16,
-        .flags = {}, .vendor_config = NULL,
-    };
-    esp_lcd_panel_handle_t panel = NULL;
-    ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(io, &panel_cfg, &panel));
-    ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-    ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, true));
-    /* Display stays OFF until launcher renders — prevents boot garbage */
-    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, false));
-    return panel;
-}
-
 /* ---- HW reset (shared GPIO40 for LCD + GT911) ---- */
 static void hw_reset(void)
 {
@@ -163,14 +127,34 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
 }
 static void lvgl_tick_cb(void *arg) { lv_tick_inc(1); }
 
-/* ---- Long-press power key → deep-sleep shutdown ---- */
-static void power_off(void)
-{
-    ESP_LOGI(TAG, "Power off (long-press)");
+/* A held power key must not repeatedly wake a critically depleted device.
+ * Sleep until release once, then silently re-arm the normal press/USB wake. */
+static RTC_DATA_ATTR bool s_low_battery_wait_release;
 
-    /* Stop audio and flush logs so the SD card is left consistent. */
-    audio_player_stop();
-    log_system_shutdown();
+typedef enum {
+    BATTERY_SHUTDOWN_IDLE,
+    BATTERY_SHUTDOWN_ANNOUNCING,
+    BATTERY_SHUTDOWN_STOPPING,
+    BATTERY_SHUTDOWN_DRAINING,
+} battery_shutdown_state_t;
+
+typedef struct {
+    battery_shutdown_state_t state;
+    int64_t started_us;
+    lv_timer_t *timer;
+    lv_bottom_sheet_t *sheet;
+} battery_protection_ctx_t;
+
+static battery_protection_ctx_t s_battery_protection_ctx;
+
+static bool battery_shutdown_active(void)
+{
+    return s_battery_protection_ctx.state != BATTERY_SHUTDOWN_IDLE;
+}
+
+static void enter_power_off_sleep(bool low_battery)
+{
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 
     /* NOTE: don't cut PIN_EN_POWER (GPIO46) here — it may power the USB/UART
      * bridge and break download-mode auto-reset. Deep sleep already powers
@@ -183,6 +167,7 @@ static void power_off(void)
 
     /* 配置 GPIO9(WAKEUP_MCU) 为输入+下拉,以便读取当前 USB 插入状态 */
     {
+        rtc_gpio_deinit(NOMADCAST_PIN_USB_WAKEUP);
         gpio_config_t usb_cfg = {
             .pin_bit_mask = BIT64(NOMADCAST_PIN_USB_WAKEUP),
             .mode = GPIO_MODE_INPUT,
@@ -195,13 +180,23 @@ static void power_off(void)
 
     /* 唤醒源:电源键(GPIO5) + WAKEUP_MCU(GPIO9, 仅当 USB 当前未插入)。
      * 若 USB 已插着(GPIO9 已为高),不把 GPIO9 加入唤醒源,否则进深睡后会立即唤醒。 */
+    rtc_gpio_deinit(NOMADCAST_PIN_KEY_POWER);
+    gpio_config_t key_cfg = {};
+    key_cfg.pin_bit_mask = BIT64(NOMADCAST_PIN_KEY_POWER);
+    key_cfg.mode = GPIO_MODE_INPUT;
+    key_cfg.pull_down_en = GPIO_PULLDOWN_ENABLE;
+    gpio_config(&key_cfg);
+
+    bool held = low_battery && gpio_get_level(NOMADCAST_PIN_KEY_POWER);
+    s_low_battery_wait_release = held;
     uint64_t wake_mask = BIT64(NOMADCAST_PIN_KEY_POWER);
-    if (!gpio_get_level(NOMADCAST_PIN_USB_WAKEUP)) {
+    if (!held && !gpio_get_level(NOMADCAST_PIN_USB_WAKEUP)) {
         wake_mask |= BIT64(NOMADCAST_PIN_USB_WAKEUP);
         rtc_gpio_pulldown_en(NOMADCAST_PIN_USB_WAKEUP);
         rtc_gpio_pullup_dis(NOMADCAST_PIN_USB_WAKEUP);
     }
-    esp_sleep_enable_ext1_wakeup(wake_mask, ESP_EXT1_WAKEUP_ANY_HIGH);
+    esp_sleep_enable_ext1_wakeup(wake_mask, held ? ESP_EXT1_WAKEUP_ANY_LOW
+                                              : ESP_EXT1_WAKEUP_ANY_HIGH);
 
     /* Keep the power key pulled LOW in deep sleep (RTC pull survives sleep),
      * so it only wakes on a real press (HIGH), not a floating pin. Must be
@@ -210,10 +205,143 @@ static void power_off(void)
     rtc_gpio_pullup_dis(NOMADCAST_PIN_KEY_POWER);
 
     /* Arm an RTC timer so an upcoming alarm wakes the device out of deep sleep. */
-    alarm_service_prepare_sleep();
+    if (!low_battery) alarm_service_prepare_sleep();
 
     ESP_LOGI(TAG, "Entering deep sleep now...");
     esp_deep_sleep_start();
+}
+
+/* ---- Long-press / idle shutdown ---- */
+static void power_off(void)
+{
+    if (battery_shutdown_active() || battery_is_critical()) return;
+    ESP_LOGI(TAG, "Power off");
+    audio_player_stop();  /* captures and persists local-file resume position */
+    log_system_shutdown();
+    display_controller_sleep();
+    enter_power_off_sleep(false);
+}
+
+static void battery_sheet_deleted(lv_event_t *e)
+{
+    (void)e;
+    s_battery_protection_ctx.sheet = NULL;
+}
+
+static void battery_sheet_acknowledge(lv_event_t *e)
+{
+    (void)e;
+    if (s_battery_protection_ctx.sheet) lv_bottom_sheet_close(s_battery_protection_ctx.sheet);
+}
+
+static void battery_notice_show(bool critical)
+{
+    if (s_battery_protection_ctx.sheet) lv_obj_delete(s_battery_protection_ctx.sheet->overlay);
+    /* The system layer stays above app closing overlays and survives navigation. */
+    s_battery_protection_ctx.sheet = lv_bottom_sheet_create(lv_layer_sys());
+    if (!s_battery_protection_ctx.sheet) return; /* protection still runs if allocation fails */
+    lv_obj_add_event_cb(s_battery_protection_ctx.sheet->overlay, battery_sheet_deleted, LV_EVENT_DELETE, NULL);
+    lv_bottom_sheet_set_dismissible(s_battery_protection_ctx.sheet, !critical);
+    lv_obj_t *content = lv_bottom_sheet_get_content(s_battery_protection_ctx.sheet);
+    lv_obj_set_style_text_font(content, g_cjk_font, 0);
+    lv_obj_set_style_text_color(content, lv_color_black(), 0);
+    lv_obj_set_flex_flow(content, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(content, 14, 0);
+    if (!critical) {
+        lv_obj_t *title = lv_label_create(content);
+        lv_label_set_text(title, tr(STR_BATTERY_LOW));
+    }
+    lv_obj_t *message = lv_label_create(content);
+    lv_obj_set_width(message, LV_PCT(100));
+    lv_label_set_text(message, tr(critical ? STR_BATTERY_SHUTDOWN : STR_BATTERY_LOW_WARN));
+    if (!critical) {
+        lv_obj_t *button = lv_button_create(content);
+        lv_obj_set_width(button, LV_PCT(100));
+        lv_obj_t *label = lv_label_create(button);
+        lv_label_set_text(label, tr(STR_CONFIRM));
+        lv_obj_center(label);
+        lv_obj_add_event_cb(button, battery_sheet_acknowledge, LV_EVENT_CLICKED, NULL);
+    }
+}
+
+/* Paused during normal operation. A CRITICAL event activates this bounded
+ * shutdown state machine on the LVGL owner task, without battery polling. */
+static void battery_shutdown_timer_cb(lv_timer_t *timer)
+{
+    if (!battery_shutdown_active()) {
+        lv_timer_pause(timer);
+        return;
+    }
+
+    int64_t elapsed = esp_timer_get_time() - s_battery_protection_ctx.started_us;
+    /* First tick is 100 ms after the event: render the notice before stop
+     * callbacks perform synchronous SD writes. */
+    if (s_battery_protection_ctx.state == BATTERY_SHUTDOWN_ANNOUNCING) {
+        s_battery_protection_ctx.state = BATTERY_SHUTDOWN_STOPPING;
+        log_uploader_pause(true);
+        /* Cooperative app stop saves playback and cancels/joins its workers.
+         * Download journals/partial files remain available for the next boot. */
+        app_manager_delete();
+        usb_storage_set_callbacks(NULL, NULL); /* no new workers on USB exit */
+    }
+    if (s_battery_protection_ctx.state == BATTERY_SHUTDOWN_STOPPING) {
+        if (usb_storage_enabled() && !usb_storage_busy()) usb_storage_set_enabled(false);
+        usb_storage_process();
+        if ((!app_manager_is_app_running() && !usb_storage_enabled() && !usb_storage_busy()) ||
+            elapsed >= 10000000) {
+            audio_player_stop();
+            log_system_shutdown();
+            lv_image_cache_drop(NULL);
+            lv_image_header_cache_drop(NULL);
+            /* Existing SD handles may finish/close, but new work cannot start. */
+            sd_access_guard_block(true);
+            s_battery_protection_ctx.state = BATTERY_SHUTDOWN_DRAINING;
+        }
+    }
+    /* Leave the notice visible for at least 3 seconds. Bound cleanup so a
+     * broken network/storage worker cannot drain the battery indefinitely. */
+    if ((s_battery_protection_ctx.state == BATTERY_SHUTDOWN_DRAINING &&
+         !usb_storage_enabled() && !usb_storage_busy() &&
+         sd_access_guard_idle() && elapsed >= 3000000) ||
+        elapsed >= 12000000) {
+        if (app_manager_is_app_running() || !sd_access_guard_idle())
+            ESP_LOGW(TAG, "Low-battery shutdown cleanup deadline reached");
+        lv_timer_pause(timer);
+        display_controller_sleep();
+        enter_power_off_sleep(true);
+    }
+}
+
+static void on_battery_event(app_event_t event, const void *data)
+{
+    if (battery_shutdown_active() || !data) return;
+    if (event == APP_EVENT_BATTERY_LOW) {
+        sleep_monitor_wake();
+        display_controller_wake();
+        battery_notice_show(false);
+    } else if (event == APP_EVENT_BATTERY_CRITICAL) {
+        const app_event_battery_t *battery = (const app_event_battery_t *)data;
+        s_battery_protection_ctx.state = BATTERY_SHUTDOWN_ANNOUNCING;
+        s_battery_protection_ctx.started_us = esp_timer_get_time();
+        sleep_monitor_wake();
+        display_controller_wake();
+        sleep_monitor_set_auto_power_off_timeout(0);
+        sleep_monitor_set_timeout(0);
+        battery_notice_show(true);
+        lv_timer_reset(s_battery_protection_ctx.timer);
+        lv_timer_resume(s_battery_protection_ctx.timer);
+        ESP_LOGW(TAG, "Critical battery (%d%%): saving state before shutdown", battery->percent);
+    }
+}
+
+static void battery_protection_init(void)
+{
+    if (s_battery_protection_ctx.timer) return;
+    /* Reserve timer memory at initialization; no periodic work until CRITICAL. */
+    s_battery_protection_ctx.timer = lv_timer_create(battery_shutdown_timer_cb, 100, NULL);
+    ESP_ERROR_CHECK(s_battery_protection_ctx.timer ? ESP_OK : ESP_ERR_NO_MEM);
+    lv_timer_pause(s_battery_protection_ctx.timer);
+    ESP_ERROR_CHECK(app_event_register(on_battery_event) ? ESP_OK : ESP_ERR_NO_MEM);
 }
 
 /* ---- Key event callback ---- */
@@ -325,11 +453,12 @@ static void lvgl_display_init(esp_lcd_panel_handle_t panel)
     lv_display_set_user_data(display, panel);
     lv_display_set_flush_cb(display, lvgl_flush_cb);
 
-    size_t buf_sz = LCD_W * 40 * sizeof(lv_color_t);
+    size_t buf_sz = LCD_W * 40 * sizeof(uint16_t); /* RGB565, not LVGL's RGB888 lv_color_t */
     lv_color_t *buf1 = (lv_color_t *)heap_caps_malloc(
         buf_sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     lv_color_t *buf2 = (lv_color_t *)heap_caps_malloc(
         buf_sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(buf1 && buf2 ? ESP_OK : ESP_ERR_NO_MEM);
     lv_display_set_buffers(display, buf1, buf2, buf_sz,
                            LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_theme_default_init(display,
@@ -419,6 +548,7 @@ static void system_services_init(const app_context_t *app)
     lang_init();
     clock_init();
     alarm_service_init();
+    battery_protection_init();
     battery_init();
 
     /* Auto power-off: default 15 min idle, persisted by Settings → General.
@@ -623,15 +753,28 @@ static void storage_init(void)
 static void main_event_loop(void)
 {
     while (1) {
+        if (!battery_shutdown_active()) app_event_process();
+        if (battery_shutdown_active()) {
+            /* Keep cooperative teardown/rendering alive, without processing
+             * keys, new playback, alarms or app/network events. */
+            lv_timer_handler();
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        input_process();
+        hal_wifi_process();
+        settings_app_process();
         usb_storage_process();
         if (usb_storage_enabled() || usb_storage_busy()) sleep_monitor_notify_activity();
-        app_event_process();
         controller_process_download();
         audio_player_process();
         alarm_service_process();
 
         uint32_t delay = lv_timer_handler();
-        vTaskDelay(delay > 0 ? pdMS_TO_TICKS(delay) : 1);
+        /* Service non-LVGL events even when LVGL has no imminent timers. */
+        if (delay > 10) delay = 10;
+        TickType_t ticks = pdMS_TO_TICKS(delay);
+        vTaskDelay(ticks > 0 ? ticks : 1);
     }
 }
 
@@ -661,17 +804,48 @@ extern "C" void app_main(void)
 
     app_context_t app = {};
 
-    check_power_on_hold();
+    if (s_low_battery_wait_release && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1) {
+        s_low_battery_wait_release = false;
+        enter_power_off_sleep(true);
+    }
+    ESP_ERROR_CHECK(app_event_init() ? ESP_OK : ESP_ERR_NO_MEM);
+    battery_probe();
+    bool boot_blocked = battery_is_critical();
+    if (!boot_blocked) check_power_on_hold();
     board_power_init();
     ESP_ERROR_CHECK(usb_storage_init());
     app.panel = nomadcast_display_init(LCD_W * 20 * 2);
     ESP_ERROR_CHECK(display_controller_init(app.panel, PIN_BACKLIGHT));
 
     lvgl_display_init(app.panel);
+    lvgl_tick_start();
+    flash_store_init();
+    lang_init();
+    if (boot_blocked) {
+        /* No splash, launcher, audio, WiFi, SD mount, or alarm service on a
+         * critically depleted boot, including a power-key/USB/timer wake. */
+        lv_obj_t *screen = lv_screen_active();
+        lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
+        lv_obj_t *message = lv_label_create(screen);
+        lv_obj_set_width(message, LCD_W - 32);
+        lv_obj_set_style_text_font(message, g_cjk_font, 0);
+        lv_obj_set_style_text_color(message, lv_color_white(), 0);
+        lv_obj_set_style_text_align(message, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(message, tr(STR_BATTERY_BOOT_BLOCKED));
+        lv_obj_center(message);
+        lv_refr_now(NULL);
+        display_controller_wake();
+        int64_t until = esp_timer_get_time() + 3000000;
+        while (esp_timer_get_time() < until) {
+            lv_timer_handler();
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        display_controller_sleep();
+        enter_power_off_sleep(true);
+    }
     app.boot_splash = boot_splash_show();
 
     app.touch_indev = app_touch_init();
-    lvgl_tick_start();
     system_services_init(&app);
 
     wifi_auto_connect();

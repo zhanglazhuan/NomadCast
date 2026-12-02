@@ -42,13 +42,6 @@ void launcher_return_home(void)
 {
     ESP_LOGI(TAG, "Global gesture: returning to Home UI");
 
-    /* Kill current app */
+    /* The manager invokes launcher_on_app_close after every worker exits. */
     app_manager_delete();
-
-    /* Delete the app's screen (see launcher_on_app_close). */
-    lv_obj_t *scr = lv_screen_active();
-    if (scr) lv_obj_delete_async(scr);
-
-    /* Reload home screen */
-    launcher_home_ui();
 }

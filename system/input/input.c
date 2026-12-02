@@ -11,6 +11,7 @@
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "input.h"
 #include "nomadcast.h"
 
@@ -27,9 +28,11 @@ typedef struct {
     input_callback_t subscribers[INPUT_MAX_CALLBACKS];
     void *subscriber_data[INPUT_MAX_CALLBACKS];
     int subscriber_count;
-} input_state_t;
+    QueueHandle_t events;
+    uint32_t dropped_events;
+} input_ctx_t;
 
-static input_state_t s_input;
+static input_ctx_t s_input_ctx;
 
 /* Button handler: gpio passed via usr_data (called from button task) */
 static void btn_handler(void *handle, void *gpio_ptr)
@@ -90,23 +93,35 @@ static void btn_handler(void *handle, void *gpio_ptr)
     default: return;
     }
 
+    if (xQueueSend(s_input_ctx.events, &event, 0) != pdTRUE) {
+        __atomic_add_fetch(&s_input_ctx.dropped_events, 1, __ATOMIC_RELAXED);
+    }
+}
+
+/* The main/LVGL task owns every subscriber callback. */
+void input_process(void)
+{
+    input_event_t event;
+    unsigned budget = 16;
+    while (s_input_ctx.events && budget-- && xQueueReceive(s_input_ctx.events, &event, 0) == pdTRUE) {
     /* Snapshot subscriber list under lock, then dispatch outside lock
      * to avoid deadlock if a callback calls input_subscribe/unsubscribe. */
     input_callback_t cb_snap[INPUT_MAX_CALLBACKS];
     void            *data_snap[INPUT_MAX_CALLBACKS];
     int              count;
 
-    xSemaphoreTake(s_input.mutex, portMAX_DELAY);
-    count = s_input.subscriber_count;
-    memcpy(cb_snap,   s_input.subscribers,      count * sizeof(input_callback_t));
-    memcpy(data_snap, s_input.subscriber_data, count * sizeof(void *));
-    xSemaphoreGive(s_input.mutex);
+    xSemaphoreTake(s_input_ctx.mutex, portMAX_DELAY);
+    count = s_input_ctx.subscriber_count;
+    memcpy(cb_snap,   s_input_ctx.subscribers,      count * sizeof(input_callback_t));
+    memcpy(data_snap, s_input_ctx.subscriber_data, count * sizeof(void *));
+    xSemaphoreGive(s_input_ctx.mutex);
 
     /* Dispatch to legacy single callback (backward compat) */
-    if (s_input.callback) s_input.callback(event, s_input.user_data);
+    if (s_input_ctx.callback) s_input_ctx.callback(event, s_input_ctx.user_data);
 
     for (int i = 0; i < count; i++) {
         if (cb_snap[i]) cb_snap[i](event, data_snap[i]);
+    }
     }
 }
 
@@ -127,10 +142,20 @@ static void create_button(int gpio, uint16_t long_press_ms)
 
 void input_init(input_callback_t cb, void *user_data)
 {
-    s_input.mutex = xSemaphoreCreateMutex();
-    s_input.callback  = cb;
-    s_input.user_data = user_data;
-    s_input.subscriber_count = 0;
+    if (s_input_ctx.events) return;
+    s_input_ctx.mutex = xSemaphoreCreateMutex();
+    s_input_ctx.events = xQueueCreate(16, sizeof(input_event_t));
+    if (!s_input_ctx.mutex || !s_input_ctx.events) {
+        if (s_input_ctx.mutex) vSemaphoreDelete(s_input_ctx.mutex);
+        if (s_input_ctx.events) vQueueDelete(s_input_ctx.events);
+        s_input_ctx.mutex = NULL;
+        s_input_ctx.events = NULL;
+        ESP_LOGE(TAG, "input queue/mutex allocation failed");
+        return;
+    }
+    s_input_ctx.callback  = cb;
+    s_input_ctx.user_data = user_data;
+    s_input_ctx.subscriber_count = 0;
     create_button(NOMADCAST_PIN_KEY_VOL_DOWN, LONG_PRESS_MS);
     create_button(NOMADCAST_PIN_KEY_VOL_UP,   LONG_PRESS_MS);
     create_button(NOMADCAST_PIN_KEY_STOP,     LONG_PRESS_MS);
@@ -140,34 +165,35 @@ void input_init(input_callback_t cb, void *user_data)
 
 void input_subscribe(input_callback_t cb, void *user_data)
 {
-    if (!cb) return;
-    xSemaphoreTake(s_input.mutex, portMAX_DELAY);
-    if (s_input.subscriber_count >= INPUT_MAX_CALLBACKS) { xSemaphoreGive(s_input.mutex); return; }
+    if (!cb || !s_input_ctx.mutex) return;
+    xSemaphoreTake(s_input_ctx.mutex, portMAX_DELAY);
+    if (s_input_ctx.subscriber_count >= INPUT_MAX_CALLBACKS) { xSemaphoreGive(s_input_ctx.mutex); return; }
     /* Avoid duplicate */
-    for (int i = 0; i < s_input.subscriber_count; i++) {
-        if (s_input.subscribers[i] == cb) { xSemaphoreGive(s_input.mutex); return; }
+    for (int i = 0; i < s_input_ctx.subscriber_count; i++) {
+        if (s_input_ctx.subscribers[i] == cb) { xSemaphoreGive(s_input_ctx.mutex); return; }
     }
-    s_input.subscribers[s_input.subscriber_count]      = cb;
-    s_input.subscriber_data[s_input.subscriber_count] = user_data;
-    s_input.subscriber_count++;
-    xSemaphoreGive(s_input.mutex);
+    s_input_ctx.subscribers[s_input_ctx.subscriber_count]      = cb;
+    s_input_ctx.subscriber_data[s_input_ctx.subscriber_count] = user_data;
+    s_input_ctx.subscriber_count++;
+    xSemaphoreGive(s_input_ctx.mutex);
 }
 
 void input_unsubscribe(input_callback_t cb)
 {
-    xSemaphoreTake(s_input.mutex, portMAX_DELAY);
-    for (int i = 0; i < s_input.subscriber_count; i++) {
-        if (s_input.subscribers[i] == cb) {
+    if (!s_input_ctx.mutex) return;
+    xSemaphoreTake(s_input_ctx.mutex, portMAX_DELAY);
+    for (int i = 0; i < s_input_ctx.subscriber_count; i++) {
+        if (s_input_ctx.subscribers[i] == cb) {
             /* Shift remaining entries down */
-            for (int j = i; j < s_input.subscriber_count - 1; j++) {
-                s_input.subscribers[j]      = s_input.subscribers[j + 1];
-                s_input.subscriber_data[j] = s_input.subscriber_data[j + 1];
+            for (int j = i; j < s_input_ctx.subscriber_count - 1; j++) {
+                s_input_ctx.subscribers[j]      = s_input_ctx.subscribers[j + 1];
+                s_input_ctx.subscriber_data[j] = s_input_ctx.subscriber_data[j + 1];
             }
-            s_input.subscriber_count--;
-            s_input.subscribers[s_input.subscriber_count]      = NULL;
-            s_input.subscriber_data[s_input.subscriber_count] = NULL;
+            s_input_ctx.subscriber_count--;
+            s_input_ctx.subscribers[s_input_ctx.subscriber_count]      = NULL;
+            s_input_ctx.subscriber_data[s_input_ctx.subscriber_count] = NULL;
             break;
         }
     }
-    xSemaphoreGive(s_input.mutex);
+    xSemaphoreGive(s_input_ctx.mutex);
 }

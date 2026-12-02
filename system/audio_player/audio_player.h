@@ -3,6 +3,9 @@
  *
  * Pipeline: http_stream → (aac|mp3)_decoder → i2s_stream
  *
+ * Control/getter APIs run on the main/LVGL owner task. Only the release-request
+ * and memory-logging APIs may be called by workers.
+ *
  * Usage:
  *   audio_player_play("https://example.com/podcast.m4a");
  *   audio_player_stop();
@@ -79,7 +82,10 @@ bool audio_player_memory_pressure(void);
 bool audio_player_is_local_source(void);
 void audio_player_log_memory(const char *where);
 
-/** Release pipeline memory without losing position (for download task).
+/** Thread-safe request: owner releases a paused pipeline if appropriate. */
+void audio_player_request_release_paused(void);
+
+/** Release pipeline memory without losing position (owner task only).
  *  After this, pause(false) will rebuild and seek to the saved position.
  *  Safe to call even when not playing — no-op if pipeline is already gone. */
 void audio_player_release(void);

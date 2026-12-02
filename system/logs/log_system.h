@@ -30,6 +30,9 @@ void log_system_init(void);
  *  Called automatically by pre-sleep callback. Safe to call multiple times. */
 void log_system_shutdown(void);
 
+/** Background flush, called by the existing uploader task. */
+void log_system_flush(void);
+
 /* ── Manual logging (for future explicit instrumentation) ───────────────── */
 
 /** Log a user-facing event.

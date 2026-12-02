@@ -46,18 +46,21 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/config)
 # Exclude conflicting ADF components (vendor/esp-adf)
 set(EXCLUDE_COMPONENTS audio_board audio_hal display_service esp_peripherals audio_sal)
 
-# Suppress warnings from the vendored ESP-ADF library (third-party code we don't
-# maintain — unused debug helpers, calloc/fabs nits, deprecated IDF driver APIs).
-# Keeps the build log clean without editing vendor files.
-add_compile_options(
-    -Wno-unused-variable
-    -Wno-unused-function
-    -Wno-calloc-transposed-args
-    -Wno-deprecated-declarations
-    -Wno-cpp
-    # C-only: -Wabsolute-value is not a valid flag for the C++ compiler
-    $<$<COMPILE_LANGUAGE:C>:-Wno-absolute-value>
-)
-
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(NomadCast)
+
+# Third-party warning exceptions are scoped to the actual ADF component targets.
+idf_build_get_property(nomadcast_components BUILD_COMPONENTS)
+foreach(component ${nomadcast_components})
+    idf_component_get_property(component_dir ${component} COMPONENT_DIR)
+    if(component_dir MATCHES "/vendor/esp-adf/")
+        idf_component_get_property(component_lib ${component} COMPONENT_LIB)
+        get_target_property(component_type ${component_lib} TYPE)
+        if(NOT component_type STREQUAL "INTERFACE_LIBRARY")
+            target_compile_options(${component_lib} PRIVATE
+                -Wno-unused-variable -Wno-unused-function -Wno-calloc-transposed-args
+                -Wno-deprecated-declarations -Wno-cpp
+                $<$<COMPILE_LANGUAGE:C>:-Wno-absolute-value>)
+        endif()
+    endif()
+endforeach()

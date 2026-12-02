@@ -30,6 +30,7 @@ void podcast_view_init(struct PodcastApp* app) {
     }
 
     page_navigator_page_t *page_builders = (page_navigator_page_t*)malloc(sizeof(page_navigator_page_t) * PODCAST_PAGE_ID_MAX);
+    if (!page_builders) { free(app->view); app->view = NULL; return; }
     memset(page_builders, 0, sizeof(page_navigator_page_t) * PODCAST_PAGE_ID_MAX);
     page_navigator_init(&app->view->page_nav, page_builders, PODCAST_PAGE_ID_MAX, app);
 
@@ -56,8 +57,8 @@ void podcast_view_deinit(struct PodcastApp* app) {
     /* Same for the download-task page's singleton refresh timer + listener. */
     podcast_view_download_task_deinit();
     if (app->view) {
-        page_navigator_deinit(&app->view->page_nav);
         free(app->view->page_nav.registry);
+        page_navigator_deinit(&app->view->page_nav);
         free(app->view);
         app->view = NULL;
     }

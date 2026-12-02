@@ -20,13 +20,16 @@ static const char *TAG = "alarm_app";
 
 /* ---- Wrappers for app_manager ---- */
 
-static void alarm_app_start(lv_obj_t *root, lv_group_t *group)
+static bool alarm_app_start(lv_obj_t *root, lv_group_t *group)
 {
     (void)root; (void)group;
 
     alarm_model_init(&g_alarm_app);
+    if (!g_alarm_app.model) return false;
     alarm_controller_init(&g_alarm_app);
+    if (!g_alarm_app.controller) return false;
     alarm_view_init(&g_alarm_app);
+    if (!g_alarm_app.view) return false;
 
     g_alarm_app.controller->model = g_alarm_app.model;
     g_alarm_app.controller->view  = g_alarm_app.view;
@@ -35,14 +38,16 @@ static void alarm_app_start(lv_obj_t *root, lv_group_t *group)
     alarm_nav_replace(&g_alarm_app, PAGE_LIST);
 
     ESP_LOGI(TAG, "ready");
+    return true;
 }
 
-static void alarm_app_stop(void)
+static bool alarm_app_stop(void)
 {
     alarm_controller_deinit(&g_alarm_app);
     alarm_view_deinit(&g_alarm_app);
     alarm_model_deinit(&g_alarm_app);
     memset(&g_alarm_app, 0, sizeof(AlarmApp));
+    return true;
 }
 
 static bool alarm_app_back(void)

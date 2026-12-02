@@ -21,6 +21,7 @@ bool hal_wifi_is_connected(void);
 
 /* Offline hint: "无网络" + "打开设置" (mirrors Podcast view_network). */
 static void deferred_open_settings(lv_timer_t *timer) {
+    if (app_manager_is_app_running()) return;
     launcher_open_app("Settings");
     lv_timer_del(timer);
 }

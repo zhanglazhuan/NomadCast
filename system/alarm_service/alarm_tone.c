@@ -24,6 +24,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -44,11 +45,13 @@ static const char *TAG = "alarm_tone";
 #define PERIOD_FRAMES  (SAMPLE_RATE / TONE_FREQ)   /* ~50 frames per sine cycle */
 
 static i2s_chan_handle_t s_tx = NULL;
-static volatile bool s_running = false;
+static _Atomic bool s_running;
+static _Atomic bool s_stopped = true;
+static SemaphoreHandle_t s_exit;
 
 static void tone_task(void *arg)
 {
-    (void)arg;
+    i2s_chan_handle_t tx = arg;
 
     int16_t on_buf[PERIOD_FRAMES * 2];
     int16_t off_buf[PERIOD_FRAMES * 2];
@@ -66,7 +69,7 @@ static void tone_task(void *arg)
         int64_t end = esp_timer_get_time() + ON_MS * 1000;
         while (s_running && esp_timer_get_time() < end) {
             size_t bw = 0;
-            if (i2s_channel_write(s_tx, on_buf, sizeof(on_buf), &bw, pdMS_TO_TICKS(20)) != ESP_OK || bw == 0) {
+            if (i2s_channel_write(tx, on_buf, sizeof(on_buf), &bw, pdMS_TO_TICKS(20)) != ESP_OK || bw == 0) {
                 vTaskDelay(pdMS_TO_TICKS(1));   /* never busy-spin on a failed write */
             }
         }
@@ -74,18 +77,25 @@ static void tone_task(void *arg)
         end = esp_timer_get_time() + OFF_MS * 1000;
         while (s_running && esp_timer_get_time() < end) {
             size_t bw = 0;
-            if (i2s_channel_write(s_tx, off_buf, sizeof(off_buf), &bw, pdMS_TO_TICKS(20)) != ESP_OK || bw == 0) {
+            if (i2s_channel_write(tx, off_buf, sizeof(off_buf), &bw, pdMS_TO_TICKS(20)) != ESP_OK || bw == 0) {
                 vTaskDelay(pdMS_TO_TICKS(1));
             }
         }
     }
 
+    i2s_channel_disable(tx);
+    i2s_del_channel(tx);
+    s_stopped = true;
+    xSemaphoreGive(s_exit);
     vTaskDelete(NULL);
 }
 
 void alarm_tone_start(void)
 {
-    if (s_running) return;
+    if (!s_stopped) return;
+    if (!s_exit) s_exit = xSemaphoreCreateBinary();
+    if (!s_exit) return;
+    xSemaphoreTake(s_exit, 0);
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true;
@@ -115,14 +125,16 @@ void alarm_tone_start(void)
     }
     i2s_channel_enable(s_tx);
 
+    s_stopped = false;
     s_running = true;
     /* Pin the tone task to CPU1 — the LVGL/UI loop runs on CPU0 (main task
      * affinity), so a high-priority audio task on CPU0 would starve it and
      * freeze the UI (this is exactly why audio_player pins its pipeline to
      * core 1). */
-    if (xTaskCreatePinnedToCore(tone_task, "alarm_tone", TASK_STACK, NULL, 10, NULL, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(tone_task, "alarm_tone", TASK_STACK, s_tx, 10, NULL, 1) != pdPASS) {
         ESP_LOGE(TAG, "task create failed");
         s_running = false;
+        s_stopped = true;
         i2s_channel_disable(s_tx);
         i2s_del_channel(s_tx);
         s_tx = NULL;
@@ -134,16 +146,16 @@ void alarm_tone_start(void)
 
 void alarm_tone_stop(void)
 {
-    if (!s_running && !s_tx) return;
-
     s_running = false;
-    /* Let the tone task observe the flag and exit (it self-deletes). */
-    vTaskDelay(pdMS_TO_TICKS(60));
-
-    if (s_tx) {
-        i2s_channel_disable(s_tx);
-        i2s_del_channel(s_tx);
-        s_tx = NULL;
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
+    while (!s_stopped) {
+        TickType_t now = xTaskGetTickCount();
+        if ((int32_t)(deadline - now) <= 0 ||
+            xSemaphoreTake(s_exit, deadline - now) != pdTRUE) {
+            ESP_LOGW(TAG, "tone is still draining; worker retains I2S ownership");
+            return;
+        }
     }
+    s_tx = NULL; /* the worker has already released the channel */
     ESP_LOGI(TAG, "stopped");
 }

@@ -26,13 +26,13 @@ extern const lv_image_dsc_t ic_podcasts_60x60;
 /* ── Startup: splash → init → navigate to network ────────────────────── */
 /* (follows pc_demo/podcast/app.c podcast_app_startup pattern) */
 
-static void podcast_app_start(lv_obj_t *root, lv_group_t *group)
+static bool podcast_app_start(lv_obj_t *root, lv_group_t *group)
 {
     (void)root; (void)group;
 
     podcast_model_init(&g_podcast_app);
-    if (!g_podcast_app.model) { ESP_LOGE(TAG, "model init failed"); return; }
-    task_store_load(&g_podcast_app);   /* restore persisted download tasks */
+    if (!g_podcast_app.model) return false;
+    if (task_store_load(&g_podcast_app) < 0) return false;
 
     /* Seed the local library from .meta.json BEFORE any completion can rewrite
      * it — otherwise the first cache_local_add of the session starts from an
@@ -59,6 +59,7 @@ static void podcast_app_start(lv_obj_t *root, lv_group_t *group)
 
     cache_playback_init(&g_podcast_app);
     podcast_view_init(&g_podcast_app);
+    if (!g_podcast_app.view) return false;
     g_podcast_app.view->page_nav.nav_ctx = NULL;
 
     /* Init HTTP stack — must be before any network request */
@@ -71,7 +72,7 @@ static void podcast_app_start(lv_obj_t *root, lv_group_t *group)
      * FABs, etc.) is built, TLS handshakes to Apple CDN timeout.
      * Hypothesis: LVGL's rendering state interferes with TCP/IP stack. */
     podcast_controller_init(&g_podcast_app);
-    if (!g_podcast_app.controller) { ESP_LOGE(TAG, "controller init failed"); return; }
+    if (!g_podcast_app.controller) return false;
     g_podcast_app.controller->model = g_podcast_app.model;
     g_podcast_app.controller->view  = g_podcast_app.view;
     if (hal_wifi_is_connected()) {
@@ -106,28 +107,35 @@ static void podcast_app_start(lv_obj_t *root, lv_group_t *group)
                                &g_podcast_app, PAGE_NETWORK, NULL);
 
     ESP_LOGI(TAG, "Ready");
+    return true;
 }
 
-static void podcast_app_stop(void)
+static bool podcast_app_stop(void)
 {
-    printf("[INF] podcast_app_stop\n");
-
-    cache_playback_save();
-
-    /* Stop any audio BEFORE tearing the app down.  Exiting the podcast app
-     * must halt playback — otherwise the pipeline keeps running after the UI
-     * is gone (and a later app's play() would race it for the I2S/decoder). */
-    hal_audio_stop();
-
-    podcast_controller_deinit(&g_podcast_app);
+    if (!g_podcast_app.stopping) {
+        /* Snapshot before stop resets the audio clock. Page cleanup runs after
+         * the cooperative worker shutdown and would otherwise only see 0. */
+        int eid = podcast_model_get_current_episode_id(&g_podcast_app);
+        const Episode *ep = podcast_model_get_episode_by_id(&g_podcast_app, eid);
+        int pos = hal_audio_get_position_sec();
+        if (ep && pos > 0)
+            cache_playback_set_position(eid, ep->channel_id, pos,
+                                        hal_audio_get_duration_sec());
+        cache_playback_save();
+        hal_audio_stop();
+    }
+    g_podcast_app.stopping = true;
+    if (!podcast_controller_deinit(&g_podcast_app)) return false;
     podcast_view_deinit(&g_podcast_app);
     podcast_model_deinit(&g_podcast_app);
 
     memset(&g_podcast_app, 0, sizeof(PodcastApp));
+    return true;
 }
 
 static bool podcast_app_back(void)
 {
+    if (!g_podcast_app.view) return false;
     return page_navigator_navigate_pop(&g_podcast_app.view->page_nav, &g_podcast_app);
 }
 

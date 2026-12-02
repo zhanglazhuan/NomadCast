@@ -47,17 +47,17 @@ typedef enum {
 
 typedef struct {
     QueueHandle_t upload_queue;
-    volatile bool paused;
+    _Atomic bool paused;
     char missing_sessions[MISSING_SESSION_CACHE][64];
     size_t missing_count;
-} log_uploader_state_t;
+} log_uploader_ctx_t;
 
-static log_uploader_state_t s_uploader;
+static log_uploader_ctx_t s_log_uploader_ctx;
 
 static bool is_missing_session(const char *session)
 {
-    for (size_t i = 0; i < s_uploader.missing_count; ++i) {
-        if (strcmp(s_uploader.missing_sessions[i], session) == 0) return true;
+    for (size_t i = 0; i < s_log_uploader_ctx.missing_count; ++i) {
+        if (strcmp(s_log_uploader_ctx.missing_sessions[i], session) == 0) return true;
     }
     return false;
 }
@@ -65,13 +65,13 @@ static bool is_missing_session(const char *session)
 static void remember_missing_session(const char *session)
 {
     if (is_missing_session(session)) return;
-    if (s_uploader.missing_count < MISSING_SESSION_CACHE) {
-        snprintf(s_uploader.missing_sessions[s_uploader.missing_count++], 64, "%s", session);
+    if (s_log_uploader_ctx.missing_count < MISSING_SESSION_CACHE) {
+        snprintf(s_log_uploader_ctx.missing_sessions[s_log_uploader_ctx.missing_count++], 64, "%s", session);
     } else {
         /* Ring-style replacement keeps the cache bounded. */
-        memmove(s_uploader.missing_sessions, s_uploader.missing_sessions[1],
-                (MISSING_SESSION_CACHE - 1) * sizeof(s_uploader.missing_sessions[0]));
-        snprintf(s_uploader.missing_sessions[MISSING_SESSION_CACHE - 1], 64, "%s", session);
+        memmove(s_log_uploader_ctx.missing_sessions, s_log_uploader_ctx.missing_sessions[1],
+                (MISSING_SESSION_CACHE - 1) * sizeof(s_log_uploader_ctx.missing_sessions[0]));
+        snprintf(s_log_uploader_ctx.missing_sessions[MISSING_SESSION_CACHE - 1], 64, "%s", session);
     }
 }
 
@@ -355,7 +355,8 @@ static void uploader_task(void *arg)
 
     while (1) {
         upload_cmd_t cmd;
-        if (xQueueReceive(s_uploader.upload_queue, &cmd, portMAX_DELAY) != pdTRUE) {
+        log_system_flush();
+        if (xQueueReceive(s_log_uploader_ctx.upload_queue, &cmd, pdMS_TO_TICKS(5000)) != pdTRUE) {
             continue;
         }
 
@@ -366,7 +367,8 @@ static void uploader_task(void *arg)
 
         /* Process one session at a time, with yield between chunks */
         while (1) {
-            if (s_uploader.paused) break;
+            log_system_flush();
+            if (s_log_uploader_ctx.paused) break;
             char *session = find_pending_session();
             if (!session) {
                 ESP_LOGI(TAG, "no pending sessions to upload");
@@ -467,27 +469,28 @@ static void uploader_task(void *arg)
 
 void log_uploader_start(void)
 {
-    if (s_uploader.upload_queue) return;
-    s_uploader.upload_queue = xQueueCreate(4, sizeof(upload_cmd_t));
-    if (!s_uploader.upload_queue) {
+    if (s_log_uploader_ctx.upload_queue) return;
+    s_log_uploader_ctx.upload_queue = xQueueCreate(4, sizeof(upload_cmd_t));
+    if (!s_log_uploader_ctx.upload_queue) {
         ESP_LOGE(TAG, "failed to create upload queue");
         return;
     }
 
-    xTaskCreate(uploader_task, "log_upload",
-                UPLOAD_TASK_STACK, NULL,
-                1,  /* priority 1 = idle (lowest above idle task) */
-                NULL);
+    if (xTaskCreate(uploader_task, "log_upload", UPLOAD_TASK_STACK, NULL, 1, NULL) != pdPASS) {
+        vQueueDelete(s_log_uploader_ctx.upload_queue);
+        s_log_uploader_ctx.upload_queue = NULL;
+        ESP_LOGE(TAG, "failed to create log flush/upload worker");
+    }
 }
 
 void log_uploader_on_wifi_connected(void)
 {
-    if (!s_uploader.upload_queue) return;
+    if (!s_log_uploader_ctx.upload_queue) return;
     upload_cmd_t cmd = UPLOAD_CMD_WIFI_CONNECTED;
-    xQueueSend(s_uploader.upload_queue, &cmd, 0);  /* non-blocking */
+    xQueueSend(s_log_uploader_ctx.upload_queue, &cmd, 0);  /* non-blocking */
 }
 
 void log_uploader_pause(bool paused)
 {
-    s_uploader.paused = paused;
+    s_log_uploader_ctx.paused = paused;
 }

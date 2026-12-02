@@ -24,11 +24,16 @@
  * @param out_duration_sec if non-NULL, receives the real duration (0 if unknown)
  * @return true on success; dst is left absent/incomplete on failure.
  */
-bool mp4_remux_to_adts(const char *src, const char *dst, int *out_duration_sec);
+typedef bool (*audio_continue_fn)(void *ctx);
+bool mp4_remux_to_adts(const char *src, const char *dst, int *out_duration_sec,
+                       audio_continue_fn keep_running, void *ctx);
+
+/** 1 = committed length matches; 0 = legacy/no marker; -1 = incomplete/unreadable. */
+int audio_file_commit_status(const char *path);
 
 /** Raw byte copy src → dst (used as the fallback when the download is not MP4,
  *  e.g. an MP3 that is already seekable). Returns true on success. */
-bool mp4_copy_file(const char *src, const char *dst);
+bool mp4_copy_file(const char *src, const char *dst, audio_continue_fn keep_running, void *ctx);
 
 /**
  * True if `path` is a complete AAC-ADTS stream (frames tile cleanly to EOF).

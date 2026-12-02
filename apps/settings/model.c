@@ -74,13 +74,8 @@ void settings_model_init(struct SettingsApp* app) {
             ESP_LOGI(TAG, "Restored connected SSID: '%s'", cur_ssid);
         }
 
-        /* Scan so the network list is populated without user action */
-        if (app->model->scanned_count == 0) {
-            hal_wifi_ap_t *nets = NULL;
-            int count = hal_wifi_scan(&nets);
-            app->model->scanned_networks = (WifiNetwork *)nets;
-            app->model->scanned_count    = count;
-        }
+        app->model->wifi_scanning = true;
+        app->model->wifi_scan_autoconnect = false;
     }
 
     ESP_LOGI(TAG, "init done");
@@ -88,6 +83,9 @@ void settings_model_init(struct SettingsApp* app) {
 
 void settings_model_deinit(struct SettingsApp* app) {
     if (app->model) {
+        if (app->model->wifi_scan_started || app->model->wifi_connecting)
+            hal_wifi_cancel_operation();
+        memset(app->model->pending_password, 0, sizeof(app->model->pending_password));
         if (app->model->scanned_networks) free(app->model->scanned_networks);
         free(app->model);
         app->model = NULL;
@@ -171,81 +169,91 @@ bool settings_model_get_wifi_enabled(struct SettingsApp* app) {
 }
 void settings_model_set_wifi_enabled(struct SettingsApp* app, bool enabled) {
     if (!app->model) return;
-    app->model->wifi_enabled = enabled;
+    SettingsModel *m = app->model;
+    m->wifi_enabled = enabled;
     flash_set_bool("settings", "wifi", enabled);
-    ESP_LOGI(TAG, "wifi enabled=%d",enabled);
-
+    m->wifi_connecting = false; m->wifi_scan_started = false;
+    m->wifi_scanning = false; m->pending_connect = false;
+    memset(m->pending_password, 0, sizeof(m->pending_password));
     if (enabled) {
-        /* Init WiFi hardware only (fast, non-blocking).
-         * Scan + auto-connect runs async via settings_model_do_scan_and_connect(). */
-        hal_wifi_init();
-        app->model->wifi_scanning = true;
-        app->model->wifi_scan_autoconnect = true;  /* enabling WiFi → scan + auto-connect */
+        if (!hal_wifi_init()) { ESP_LOGE(TAG, "WiFi init failed"); m->wifi_enabled = false; return; }
+        m->wifi_scanning = true; m->wifi_scan_autoconnect = true;
+        m->wifi_next_credential = 0;
     } else {
-        app->model->connected_ssid[0] = '\0';
-        if (app->model->scanned_networks) free(app->model->scanned_networks);
-        app->model->scanned_networks = NULL;
-        app->model->scanned_count = 0;
+        m->connected_ssid[0] = '\0';
+        free(m->scanned_networks); m->scanned_networks = NULL; m->scanned_count = 0;
         hal_wifi_deinit();
-        /* APP_EVENT_WIFI_DISCONNECTED fired by esp_wifi_stop → event handler */
     }
 }
 
-/**
- * @brief Async scan + auto-connect. Called from a timer after WiFi init,
- *        so the UI switch responds instantly and this work runs in the background.
- */
-void settings_model_do_scan_and_connect(struct SettingsApp *app)
-{
-    if (!app->model || !app->model->wifi_enabled) return;
+void settings_model_do_scan_and_connect(struct SettingsApp *app) {
+    settings_model_request_wifi_scan(app);
+    if (app->model) { app->model->wifi_scan_autoconnect = true; app->model->wifi_next_credential = 0; }
+}
 
-    ESP_LOGI(TAG, "Async scan + connect starting…");
+bool settings_model_connect(struct SettingsApp *app, const char *ssid, const char *password,
+                            const uint8_t *bssid, uint8_t channel) {
+    SettingsModel *m = app->model;
+    if (!m || !m->wifi_enabled || m->wifi_connecting || m->wifi_scan_started) return false;
+    if (!hal_wifi_connect_start(ssid, password, bssid, channel)) return false;
+    snprintf(m->pending_ssid, sizeof(m->pending_ssid), "%s", ssid);
+    snprintf(m->pending_password, sizeof(m->pending_password), "%s", password);
+    m->pending_connect = false;
+    m->wifi_connecting = true;
+    return true;
+}
 
-    /* 1. Scan */
-    hal_wifi_ap_t *nets = NULL;
-    int count = hal_wifi_scan(&nets);
-    app->model->scanned_networks = (WifiNetwork *)nets;
-    app->model->scanned_count    = count;
-
-    /* 2. Auto-connect: try saved credentials newest-first */
-    wifi_cred_t creds[MAX_WIFI_CREDS];
-    int ncreds = wifi_cred_load_all(creds, MAX_WIFI_CREDS);
-    for (int i = 0; i < ncreds; i++) {
-        bool in_range = false;
-        for (int j = 0; j < count; j++) {
-            if (strcmp(nets[j].ssid, creds[i].ssid) == 0) {
-                in_range = true; break;
-            }
-        }
-        if (!in_range) continue;
-
-        ESP_LOGI(TAG, "Auto-connecting to '%s'…", creds[i].ssid);
-        hal_wifi_connect(creds[i].ssid, creds[i].password);
-        bool ok = false;
-        const char *err = NULL;
-        hal_wifi_get_connect_result(&ok, &err);
-        if (ok) {
-            strncpy(app->model->connected_ssid, creds[i].ssid,
-                    sizeof(app->model->connected_ssid) - 1);
-            wifi_cred_save(creds[i].ssid, creds[i].password);
-            ESP_LOGI(TAG, "Auto-connected to '%s'", creds[i].ssid);
-            break;
-        } else {
-            int reason = hal_wifi_get_disconnect_reason();
-            ESP_LOGW(TAG, "Auto-connect to '%s' failed: %s (reason %d)",
-                     creds[i].ssid, err ? err : "?", reason);
-            /* Only delete credential on password-related errors.
-             * Transient failures (weak signal, AP congestion, timeout)
-             * should NOT purge the saved password. */
-            if (reason == 2 || reason == 202) {
-                ESP_LOGI(TAG, "Deleting credential for '%s' (password error)", creds[i].ssid);
-                wifi_cred_delete(creds[i].ssid);
-            }
+bool settings_model_process(struct SettingsApp *app) {
+    SettingsModel *m = app->model;
+    if (!m || !m->wifi_enabled || app->stopping) return false;
+    bool changed = false;
+    if (m->wifi_scanning && !m->wifi_scan_started && !m->wifi_connecting) {
+        if (hal_wifi_scan_start()) m->wifi_scan_started = true;
+        else { m->wifi_scanning = false; changed = true; }
+    }
+    if (m->wifi_scan_started) {
+        hal_wifi_ap_t *networks = NULL;
+        int count = hal_wifi_scan_take(&networks);
+        if (count >= 0) {
+            free(m->scanned_networks);
+            m->scanned_networks = (WifiNetwork *)networks; m->scanned_count = count;
+            m->wifi_scan_started = false; m->wifi_scanning = false;
+            changed = true;
         }
     }
-
-    app->model->wifi_scanning = false;
-    ESP_LOGI(TAG, "Async scan + connect done");
+    if (m->wifi_connecting) {
+        bool connected; const char *error;
+        if (hal_wifi_get_connect_result(&connected, &error)) {
+            m->wifi_connecting = false;
+            m->pending_connect = true;
+            if (connected) {
+                snprintf(m->connected_ssid, sizeof(m->connected_ssid), "%s", m->pending_ssid);
+                wifi_cred_save(m->pending_ssid, m->pending_password);
+                m->wifi_scan_autoconnect = false;
+            } else ESP_LOGW(TAG, "connection failed: %s", error ? error : "unknown");
+            memset(m->pending_password, 0, sizeof(m->pending_password));
+            changed = true;
+        }
+    }
+    if (m->wifi_scan_autoconnect && !m->wifi_scanning && !m->wifi_connecting) {
+        wifi_cred_t credentials[MAX_WIFI_CREDS];
+        int count = wifi_cred_load_all(credentials, MAX_WIFI_CREDS);
+        while (m->wifi_next_credential < count) {
+            wifi_cred_t *cred = &credentials[m->wifi_next_credential++];
+            bool submitted = false;
+            for (int i = 0; i < m->scanned_count; ++i) {
+                WifiNetwork *net = &m->scanned_networks[i];
+                if (strcmp(net->ssid, cred->ssid) == 0) {
+                    submitted = settings_model_connect(app, cred->ssid, cred->password, net->bssid, net->channel);
+                    break;
+                }
+            }
+            if (submitted) break;
+        }
+        memset(credentials, 0, sizeof(credentials));
+        if (!m->wifi_connecting) m->wifi_scan_autoconnect = false;
+    }
+    return changed;
 }
 
 const char* settings_model_get_connected_ssid(struct SettingsApp* app) {
@@ -262,51 +270,12 @@ const WifiNetwork* settings_model_get_scanned_networks(struct SettingsApp* app) 
 }
 
 void settings_model_request_wifi_scan(struct SettingsApp* app) {
-    if (!app->model || !app->model->wifi_enabled) return;
-
-    /* Ensure WiFi hardware is initialized (idempotent) */
-    hal_wifi_init();
-
-    /* Clear the current list so the view renders an empty "Scanning..." state.
-     * The actual (blocking) scan runs afterwards from the view's timer via
-     * settings_model_start_wifi_scan(). */
-    if (app->model->scanned_networks) {
-        free(app->model->scanned_networks);
-        app->model->scanned_networks = NULL;
-    }
-    app->model->scanned_count = 0;
+    if (!app->model || !app->model->wifi_enabled || app->model->wifi_connecting ||
+        app->model->wifi_scan_started) return;
     app->model->wifi_scanning = true;
-    app->model->wifi_scan_autoconnect = false;  /* manual scan: list only, don't touch connection */
+    app->model->wifi_scan_autoconnect = false;
 }
-
-void settings_model_start_wifi_scan(struct SettingsApp* app) {
-    if (!app->model || !app->model->wifi_enabled) return;
-
-    /* Ensure WiFi hardware is initialized (idempotent) */
-    hal_wifi_init();
-
-    /* Free old results */
-    if (app->model->scanned_networks) {
-        free(app->model->scanned_networks);
-        app->model->scanned_networks = NULL;
-    }
-    app->model->scanned_count = 0;
-    app->model->wifi_scanning = true;
-
-    /* Real blocking scan (~1-3 s) */
-    hal_wifi_ap_t *nets = NULL;
-    int count = hal_wifi_scan(&nets);
-
-    /* hal_wifi_ap_t and WifiNetwork have identical binary layout — safe cast */
-    app->model->scanned_networks = (WifiNetwork *)nets;
-    app->model->scanned_count    = count;
-    app->model->wifi_scanning    = false;
-    ESP_LOGI(TAG, "wifi scan complete, %d networks found", count);
-    for (int i = 0; i < count; i++) {
-        ESP_LOGI(TAG, "  [%d] \"%s\"  RSSI=%d dBm",
-                 i + 1, nets[i].ssid, nets[i].rssi);
-    }
-}
+void settings_model_start_wifi_scan(struct SettingsApp* app) { settings_model_request_wifi_scan(app); }
 
 void settings_model_set_pending_connect(struct SettingsApp* app, const char* ssid) {
     if (!app->model) return;
@@ -315,40 +284,12 @@ void settings_model_set_pending_connect(struct SettingsApp* app, const char* ssi
     app->model->pending_ssid[sizeof(app->model->pending_ssid) - 1] = '\0';
 }
 
-bool settings_model_auto_connect(struct SettingsApp* app, const char *ssid)
-{
-    if (!app->model || !app->model->wifi_enabled) return false;
-
-    /* Look up saved password */
-    char saved_pwd[64];
-    if (!wifi_cred_find(ssid, saved_pwd, sizeof(saved_pwd)))
-        return false;
-
-    ESP_LOGI(TAG, "Auto-connecting to '%s' with saved password…", ssid);
-    hal_wifi_connect(ssid, saved_pwd);
-
-    bool ok = false;
-    const char *err = NULL;
-    hal_wifi_get_connect_result(&ok, &err);
-
-    if (ok) {
-        strncpy(app->model->connected_ssid, ssid,
-                sizeof(app->model->connected_ssid) - 1);
-        wifi_cred_save(ssid, saved_pwd);
-        ESP_LOGI(TAG, "Auto-connected to '%s'", ssid);
-        return true;
-    } else {
-        int reason = hal_wifi_get_disconnect_reason();
-        ESP_LOGW(TAG, "Auto-connect to '%s' failed: %s (reason %d)",
-                 ssid, err ? err : "?", reason);
-        /* Only delete credential on password-related errors (2, 202).
-         * Transient failures should not purge the saved password. */
-        if (reason == 2 || reason == 202) {
-            ESP_LOGI(TAG, "Deleting credential for '%s' (password error)", ssid);
-            wifi_cred_delete(ssid);
-        }
-        return false;
-    }
+bool settings_model_auto_connect(struct SettingsApp* app, const char *ssid) {
+    char password[64];
+    if (!wifi_cred_find(ssid, password, sizeof(password))) return false;
+    bool submitted = settings_model_connect(app, ssid, password, NULL, 0);
+    memset(password, 0, sizeof(password));
+    return submitted;
 }
 
 bool settings_model_get_and_clear_pending_connect(struct SettingsApp* app, char* ssid_out, int ssid_size) {

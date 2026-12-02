@@ -22,6 +22,12 @@ void podcast_model_init(struct PodcastApp *app)
     if (app->model) {
         app->model->download_mutex = xSemaphoreCreateMutex();
         if (!app->model->download_mutex) { free(app->model); app->model = NULL; return; }
+        app->model->task_store_mutex = xSemaphoreCreateMutex();
+        if (!app->model->task_store_mutex) {
+            vSemaphoreDelete(app->model->download_mutex);
+            free(app->model); app->model = NULL; return;
+        }
+        app->model->next_download_id = 1;
         app->model->net_state = NET_STATE_IDLE;
         app->model->font_size = flash_get_i32("podcast", "font", 2);          /* default Large */
         app->model->download_quality = flash_get_i32("podcast", "qual", 1);   /* default Medium */
@@ -61,6 +67,7 @@ void podcast_model_deinit(struct PodcastApp *app)
     if (!app->model) return;
     PodcastModel *m = app->model;
     if (m->download_mutex) vSemaphoreDelete(m->download_mutex);
+    if (m->task_store_mutex) vSemaphoreDelete(m->task_store_mutex);
     free(m->network_channels); free(m->network_episodes);
     free(m->local_channels); free(m->local_episodes);
     free(m->queue); free(m->download_tasks);

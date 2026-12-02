@@ -22,7 +22,7 @@ static void on_weather_event(app_event_t event, const void *data)
     if (event != APP_EVENT_WEATHER_UPDATED) return;
 
     WeatherApp *app = &g_weather_app;
-    if (!app || !app->view || !app->model) return;
+    if (!app || app->stopping || !app->view || !app->model) return;
 
     int pg = app->model->current_page;
     if (pg == PAGE_NONE) pg = PAGE_CURRENT;
@@ -38,6 +38,7 @@ void weather_view_init(struct WeatherApp* app) {
 
     page_navigator_page_t* page_builders = (page_navigator_page_t*)malloc(
         sizeof(page_navigator_page_t) * WEATHER_PAGE_ID_MAX);
+    if (!page_builders) { free(app->view); app->view = NULL; return; }
     memset(page_builders, 0, sizeof(page_navigator_page_t) * WEATHER_PAGE_ID_MAX);
     page_navigator_init(&app->view->page_nav, page_builders, WEATHER_PAGE_ID_MAX, app);
 
@@ -52,8 +53,8 @@ void weather_view_init(struct WeatherApp* app) {
 void weather_view_deinit(struct WeatherApp* app) {
     if (app->view) {
         app_event_unregister(on_weather_event);
-        page_navigator_deinit(&app->view->page_nav);
         free(app->view->page_nav.registry);
+        page_navigator_deinit(&app->view->page_nav);
         free(app->view);
         app->view = NULL;
     }

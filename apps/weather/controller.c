@@ -29,8 +29,7 @@ typedef struct {
 static void worker_fetch(struct WeatherApp *app);
 static void worker_locate(struct WeatherApp *app);
 
-/* Defined in apps/settings/hal_esp.c — shared across apps (podcast proves link). */
-bool hal_wifi_is_connected(void);
+#include "wifi_hal.h"
 
 static bool ensure_network(WeatherModel *m) {
     if (hal_wifi_is_connected()) return true;
@@ -58,7 +57,8 @@ static void *weather_psram_malloc(size_t sz) {
 static void weather_post(struct WeatherApp *app, const weather_cmd_t *cmd) {
     WeatherController *c = app->controller;
     if (!c || !c->queue || !c->running) return;
-    xQueueSend((QueueHandle_t)c->queue, cmd, 0);
+    if (xQueueSend((QueueHandle_t)c->queue, cmd, 0) != pdTRUE)
+        ESP_LOGW(TAG, "command queue full; request rejected");
 }
 
 /* ── Worker commands (run on the worker task) ─────────────────────────────── */
@@ -151,7 +151,7 @@ static void weather_worker(void *arg) {
     WeatherModel *m = app->model;
 
     weather_cmd_t cmd;
-    while (c->running) {
+    while (__atomic_load_n(&c->running, __ATOMIC_ACQUIRE)) {
         if (!xQueueReceive((QueueHandle_t)c->queue, &cmd, pdMS_TO_TICKS(250))) continue;
         if (cmd.cmd == WCMD_STOP) break;
 
@@ -167,7 +167,7 @@ static void weather_worker(void *arg) {
         app_event_fire(APP_EVENT_WEATHER_UPDATED, NULL);
     }
 
-    c->task = NULL;
+    __atomic_store_n(&c->task, NULL, __ATOMIC_RELEASE);
     vTaskDelete(NULL);
 }
 
@@ -183,6 +183,7 @@ void weather_controller_init(struct WeatherApp *app) {
     c->model = NULL;
     c->view  = NULL;
     c->queue = xQueueCreate(4, sizeof(weather_cmd_t));
+    if (!c->queue) { free(c); app->controller = NULL; return; }
 
     cJSON_Hooks hooks = {
         .malloc_fn = weather_psram_malloc,
@@ -194,31 +195,24 @@ void weather_controller_init(struct WeatherApp *app) {
     if (xTaskCreatePinnedToCore(weather_worker, "weather", 8192, app, 5,
                                 (TaskHandle_t *)&c->task, 1) != pdPASS) {
         ESP_LOGE(TAG, "worker task create failed");
-        c->running = false;
+        vQueueDelete((QueueHandle_t)c->queue);
+        free(c); app->controller = NULL;
+        return;
     }
     ESP_LOGI(TAG, "init done");
 }
 
-void weather_controller_deinit(struct WeatherApp *app) {
+bool weather_controller_deinit(struct WeatherApp *app) {
     WeatherController *c = app->controller;
-    if (!c) return;
-
-    c->running = false;
-    if (c->queue) {
-        weather_cmd_t stop = { .cmd = WCMD_STOP };
-        xQueueSend((QueueHandle_t)c->queue, &stop, 0);
-    }
-    /* Wait for the worker to observe running=false and exit. A network op can
-     * block up to ~15 s (locate + fetch can chain), so allow generous headroom. */
-    for (int i = 0; i < 18000 && c->task; i++) vTaskDelay(pdMS_TO_TICKS(10));
-
-    if (c->queue) {
-        vQueueDelete((QueueHandle_t)c->queue);
-        c->queue = NULL;
-    }
+    if (!c) return true;
+    __atomic_store_n(&c->running, false, __ATOMIC_RELEASE);
+    weather_cmd_t stop = { .cmd = WCMD_STOP };
+    xQueueSend((QueueHandle_t)c->queue, &stop, 0);
+    if (__atomic_load_n(&c->task, __ATOMIC_ACQUIRE)) return false;
+    vQueueDelete((QueueHandle_t)c->queue);
     free(c);
     app->controller = NULL;
-    ESP_LOGI(TAG, "deinit done");
+    return true;
 }
 
 /* ── UI-thread entry points ────────────────────────────────────────────────── */
