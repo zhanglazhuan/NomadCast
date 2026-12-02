@@ -1380,6 +1380,33 @@ static void dl_scratch_path(const char *aac_path, char *out, int out_sz)
     }
 }
 
+/* Resolve the on-SD path of a downloaded episode from its local-library record.
+ * The network feed can edit an episode's title after download (Ximalaya
+ * truncates titles in-place), so a path derived from the CURRENT title no longer
+ * matches the file that was written under the OLD title — the "shows as not
+ * downloaded even though it's on SD" box bug. The local library keeps the title
+ * as it was at download time, so match the network episode to its local record
+ * by audio_url (the CDN URL is unchanged by a title edit, and is already the
+ * key local_model_add dedups on) and derive the path from the LOCAL title.
+ * Returns true and fills `out` when found. */
+static bool local_file_for_episode(struct PodcastApp *app, const Episode *ep,
+                                   char *out, int out_sz)
+{
+    PodcastModel *m = app->model;
+    if (!m || !ep || !ep->audio_url[0]) return false;
+
+    for (int i = 0; i < m->local_episode_count; i++) {
+        const Episode *le = &m->local_episodes[i];
+        if (!le->audio_url[0] || strcmp(le->audio_url, ep->audio_url) != 0)
+            continue;
+        const Channel *lch = podcast_model_get_channel_by_id(app, le->channel_id);
+        if (!lch) continue;
+        podcast_local_audio_path(lch->title, le->title, out, out_sz);
+        return true;
+    }
+    return false;
+}
+
 void podcast_controller_media_for_episode(struct PodcastApp *app, int eid,
                                           char *out, int out_sz)
 {
@@ -1388,10 +1415,24 @@ void podcast_controller_media_for_episode(struct PodcastApp *app, int eid,
     const Episode *ep = podcast_model_get_episode_by_id(app, eid);
     if (!ep) return;
 
-    /* Prefer the downloaded local file if present on SD (plays offline). */
+    /* Prefer the downloaded local file if present on SD (plays offline).
+     * Resolve via the local library first so a post-download title change
+     * still finds the file under its original on-SD name. */
+    char local[1536];
+    if (local_file_for_episode(app, ep, local, sizeof(local))) {
+        FILE *f = fopen(local, "rb");
+        if (f) {
+            fclose(f);
+            snprintf(out, out_sz, "%s", local);
+            ESP_LOGI(TAG, "media: local file %s", local);
+            return;
+        }
+    }
+
+    /* Fallback: derive from the current titles (legacy/recovered entries whose
+     * audio_url is empty can't be matched by the library). */
     const Channel *ch = podcast_model_get_channel_by_id(app, ep->channel_id);
     if (ch) {
-        char local[1536];
         podcast_local_audio_path(ch->title, ep->title, local, sizeof(local));
         FILE *f = fopen(local, "rb");
         if (f) {
@@ -1422,14 +1463,19 @@ bool podcast_controller_episode_playable(struct PodcastApp *app, int eid)
 bool podcast_controller_is_downloaded(struct PodcastApp *app, int eid)
 {
     /* A network episode counts as "downloaded" only when its on-SD file exists
-     * AND is a complete M4A (moov atom present). Deriving the path from titles
-     * keeps this in sync with the downloader's file naming; probing the box
-     * structure means a mid-download partial file never shows as done. */
+     * AND is complete. Resolve through the local library (keyed by audio_url)
+     * first so a post-download title change still finds the file under its
+     * original name; probing completeness means a mid-download partial file
+     * never shows as done. */
     const Episode *ep = podcast_model_get_episode_by_id(app, eid);
     if (!ep) return false;
+
+    char local[1536];
+    if (local_file_for_episode(app, ep, local, sizeof(local)))
+        return cache_local_file_complete(local);
+
     const Channel *ch = podcast_model_get_channel_by_id(app, ep->channel_id);
     if (!ch) return false;
-    char local[1536];
     podcast_local_audio_path(ch->title, ep->title, local, sizeof(local));
     return cache_local_file_complete(local);
 }

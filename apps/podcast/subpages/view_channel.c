@@ -28,10 +28,10 @@ extern const lv_image_dsc_t ic_info;
  * Must exceed the max episodes per channel (100+ pages → 1000+ episodes). */
 #define EPISODE_ID_PER_CHANNEL 100000
 
-/* Local episode list sort modes. SORT_ASC = the network feed order (default). */
+/* Local episode list sort modes. 默认正序 = network feed order (default). */
 typedef enum {
-    SORT_ASC = 0,    /* 默认正序 — same order as the network feed */
-    SORT_DESC,       /* 默认反序 — reverse of the network feed */
+    SORT_ASC = 0,    /* 默认正序 — match the network episode list order */
+    SORT_DESC,       /* 默认反序 — reverse of the network order */
     SORT_NEWEST,     /* 最新下载 — newest download first */
     SORT_OLDEST,     /* 最早下载 — oldest download first */
 } local_sort_mode_t;
@@ -592,15 +592,43 @@ static void on_info_clicked(lv_event_t *e) {
     }
 }
 
-/* Network feed index of an episode — the low digits of its episode id
- * (id = channel_id * EPISODE_ID_PER_CHANNEL + feed_index). Sorting by the raw
- * id was wrong because the channel_id prefix is the TRANSIENT chart position
- * (c->id = i+1 on each chart fetch), not a stable identity: episodes of the
- * same channel downloaded in different sessions got different prefixes, so id
- * order no longer matched the network feed order. The feed index alone encodes
- * the network order. NOTE: this is only a FALLBACK now — orphan-recovered
- * episodes carry a filename hash id, so their `% 100000` value is meaningless;
- * the primary sort key is the persisted published date (see below). */
+/* Parse an RFC 2822 date ("Wed, 25 Nov 2026 23:00:00 GMT") into a Unix epoch
+ * (UTC). strptime isn't reliably present in ESP-IDF's newlib, so parse by hand.
+ * Returns -1 on any parse failure — callers treat -1 as "no date". */
+static long long rfc2822_to_epoch(const char *s) {
+    if (!s || !s[0]) return -1;
+    const char *p = s;
+    if (p[3] == ',') p += 5;              /* skip the decorative "Www, " */
+    while (*p == ' ') p++;
+
+    int day = 0, year = 0, hour = 0, min = 0, sec = 0;
+    char mon[8] = {0};
+    if (sscanf(p, "%d %7s %d %d:%d:%d", &day, mon, &year, &hour, &min, &sec) < 6)
+        return -1;
+
+    static const char *const MONTHS[] =
+        {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    int m = 0;
+    for (int i = 0; i < 12; i++)
+        if (strncasecmp(mon, MONTHS[i], 3) == 0) { m = i + 1; break; }
+    if (m < 1 || m > 12 || day < 1 || day > 31 || year < 1970)
+        return -1;
+
+    /* Days since civil (Howard Hinnant's algorithm), valid for 1970..2199. */
+    long y = year, mm = m, d = day;
+    y -= (mm <= 2);
+    long era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153u * (unsigned)(mm + (mm > 2 ? -3 : 9)) + 2u) / 5u + (unsigned)d - 1u;
+    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    long long days = (long long)era * 146097LL + (long long)doe - 719468LL;
+
+    return days * 86400LL + (long long)hour * 3600LL + (long long)min * 60LL + sec;
+}
+
+/* Feed index of an episode — the low digits of its episode id
+ * (id = channel_id * EPISODE_ID_PER_CHANNEL + feed_index). Only a deterministic
+ * tie-break for same-date / no-date pairs; the primary sort key is pub_date. */
 static int local_feed_index(const Episode *e) {
     return e->id % EPISODE_ID_PER_CHANNEL;
 }
@@ -608,14 +636,13 @@ static int local_feed_index(const Episode *e) {
 /* Ordering comparator for the local episode list. Returns >0 when `a` should
  * sort AFTER `b`.
  *
- * 默认正序 (SORT_ASC) must mirror the network feed, which lists episodes
- * newest-first by their published date (iTunes releaseDate — ISO-8601 UTC, so
- * a plain string compare sorts chronologically). 默认反序 (SORT_DESC) is its
- * reverse. The published date is the correct key because it is stable across
- * sessions (unlike the transient channel_id prefix) AND survives orphan
- * recovery (unlike `id % 100000`, which is a hash for recovered files).
- * Episodes without a published date (recovered orphans / pre-field downloads,
- * before the backfill fills them in) fall back to the feed index. */
+ * 默认正序 (SORT_ASC) mirrors the NETWORK episode list, which is newest-first
+ * — i.e. published date DESCENDING. 默认反序 (SORT_DESC) is the reverse. The
+ * key is the published date parsed to an epoch: NOT strcmp on the raw RFC 2822
+ * string (its leading day-of-week abbrev breaks lexicographic order) and NOT
+ * `id % 100000` (the download-time feed position, which drifts as a daily feed
+ * grows). Same-date or no-date pairs fall back to the feed index so the order
+ * stays deterministic. */
 static int local_sort_cmp_before(const Episode *a, const Episode *b, int mode) {
     int r = 0;
     switch (mode) {
@@ -630,23 +657,17 @@ static int local_sort_cmp_before(const Episode *a, const Episode *b, int mode) {
         case SORT_ASC:
         case SORT_DESC:
         default: {
-            bool ha = a->pub_date[0] != '\0';
-            bool hb = b->pub_date[0] != '\0';
-            if (ha && hb) {
-                int pc = strcmp(a->pub_date, b->pub_date);
-                if (pc != 0)
-                    r = (mode == SORT_DESC) ? ((pc < 0) ? -1 : 1)
-                                            : ((pc < 0) ? 1 : -1);
-            } else if (ha != hb) {
-                /* known published date before unknown (recovered orphan/legacy) */
-                r = (mode == SORT_DESC) ? (ha ? 1 : -1) : (ha ? -1 : 1);
-            }
-            if (r == 0) {
+            long long ta = rfc2822_to_epoch(a->pub_date);
+            long long tb = rfc2822_to_epoch(b->pub_date);
+            if (ta != tb) {
+                r = (mode == SORT_ASC) ? ((ta > tb) ? -1 : 1)   /* newest first */
+                                       : ((ta < tb) ? -1 : 1);  /* oldest first */
+            } else {
                 int fa = local_feed_index(a);
                 int fb = local_feed_index(b);
                 if (fa != fb)
-                    r = (mode == SORT_DESC) ? ((fa < fb) ? 1 : -1)
-                                            : ((fa > fb) ? 1 : -1);
+                    r = (mode == SORT_ASC) ? ((fa < fb) ? -1 : 1)
+                                           : ((fa > fb) ? 1 : -1);
             }
             break;
         }
@@ -1060,7 +1081,7 @@ static lv_obj_t *build_channel_page(struct PodcastApp *app, void *user_data) {
 
     /* ── Build episode list ── */
     if (channel && channel->downloaded) {
-        ctx->sort_mode = SORT_ASC;   /* default: same order as the network feed */
+        ctx->sort_mode = SORT_ASC;   /* default: 默认正序 = network feed order */
         render_local_list(ctx);
         local_backfill_if_needed(ctx);   /* recover pub_date for legacy/orphan episodes */
     } else {

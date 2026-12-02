@@ -189,6 +189,14 @@ static audio_element_handle_t create_decoder(void) {
     cfg.task_core     = 1;
     cfg.stack_in_ext  = true;
     cfg.plus_enable   = true;
+    /* HE-AAC (SBR/PS) decode runs the codec inline on this element's task. The
+     * esp_decoder default stack (3 KB, ESP_DECODER_TASK_STACK_SIZE) is sized for
+     * LC AAC; the SBR QMF filterbanks + PS processing overflow it (there is no
+     * stack canary: CONFIG_STACK_CHECK_NONE), corrupting the adjacent PSRAM and
+     * later aborting on heap checks → the "download → play local → black screen
+     * reboot". The standalone aac_decoder element uses 5 KB; give the wrapper a
+     * comfortable margin (stack is in PSRAM, so no internal-DRAM cost). */
+    cfg.task_stack    = 8 * 1024;
     audio_decoder_t decoder_list[] = {
         DEFAULT_ESP_MP3_DECODER_CONFIG(),
         DEFAULT_ESP_AAC_DECODER_CONFIG(),
@@ -506,8 +514,10 @@ static void capture_position(void) {
      * point, making the progress bar count up from 0 instead of resuming). */
     if (s_audio_player_ctx.i2s) {
         audio_element_info_t info = {0};
-        if (audio_element_getinfo(s_audio_player_ctx.i2s, &info) == ESP_OK && info.sample_rates) {
-            s_audio_player_ctx.resume_sec = s_audio_player_ctx.base_sec +
+
+        if (audio_element_getinfo(s_player.i2s, &info) == ESP_OK &&
+            info.sample_rates > 0 && info.channels > 0 && info.bits >= 8) {
+            s_player.resume_sec = s_player.base_sec +
                 (int)(info.byte_pos / (info.sample_rates *
                                        info.channels * (info.bits / 8)));
             s_audio_player_ctx.last_time_sec = s_audio_player_ctx.resume_sec;
@@ -905,10 +915,23 @@ void audio_player_process(void)
 
         audio_element_info_t info = {0};
         esp_err_t err = audio_element_getinfo(decoder, &info);
-        if (err == ESP_OK) audio_element_setinfo(s_audio_player_ctx.i2s, &info);
+
+        /* Apply the decoded format to I2S. Do NOT use audio_element_setinfo()
+         * here: it memcpy's the whole audio_element_info_t, including the
+         * decoder's `char *uri` pointer, aliasing it into the i2s element so
+         * both elements later free the same heap block on deinit
+         * (audio_element_set_uri(NULL)) → double free → heap corruption →
+         * reboot. i2s_stream_set_clk() sets the scalar format fields itself. */
         if (err == ESP_OK) {
-            err = i2s_stream_set_clk(s_audio_player_ctx.i2s, info.sample_rates,
-                                     info.bits, info.channels);
+            if (info.sample_rates > 0 && info.channels >= 1 &&
+                info.channels <= 2 &&
+                (info.bits == 8 || info.bits == 16 ||
+                 info.bits == 24 || info.bits == 32)) {
+                err = i2s_stream_set_clk(s_player.i2s, info.sample_rates,
+                                         info.bits, info.channels);
+            } else {
+                err = ESP_ERR_INVALID_ARG;
+            }
         }
         if (err == ESP_OK) {
             ESP_LOGI(TAG, "I2S synced: %d Hz, %d bit, %d ch",
@@ -1154,8 +1177,9 @@ bool audio_player_is_playing(void) { return s_audio_player_ctx.playing; }
 int audio_player_get_position_sec(void) {
     if (s_audio_player_ctx.pipeline && s_audio_player_ctx.playing && s_audio_player_ctx.i2s) {
         audio_element_info_t info = {0};
-        if (audio_element_getinfo(s_audio_player_ctx.i2s, &info) == ESP_OK && info.sample_rates) {
-            s_audio_player_ctx.last_time_sec = s_audio_player_ctx.base_sec +
+        if (audio_element_getinfo(s_player.i2s, &info) == ESP_OK &&
+            info.sample_rates > 0 && info.channels > 0 && info.bits >= 8) {
+            s_player.last_time_sec = s_player.base_sec +
                 (int)(info.byte_pos / (info.sample_rates *
                                        info.channels * (info.bits / 8)));
         }
