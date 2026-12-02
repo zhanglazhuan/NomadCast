@@ -74,7 +74,9 @@ void esp_partition_munmap(esp_partition_mmap_handle_t);
                LVGL / "src/font/fmt_txt/lv_font_fmt_txt.c", LVGL / "src/misc/lv_utils.c",
                LVGL / "src/font/lv_font_montserrat_14.c"]
     executable = work / "test_font.exe"
-    subprocess.run([gcc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+    # GCC builds differ in their default bidi checks; require the same strict
+    # policy locally and in CI, including characters inside generated comments.
+    subprocess.run([gcc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wbidi-chars=any",
                     "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                     "-DLV_CONF_SKIP", "-DLV_FONT_FMT_TXT_LARGE=1", "-DLV_USE_FONT_COMPRESSED=0",
                     "-DLV_USE_LOG=0", "-DLV_USE_ASSERT_MALLOC=0", "-DLV_USE_ASSERT_NULL=0",

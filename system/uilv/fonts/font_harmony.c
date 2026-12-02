@@ -901,13 +901,13 @@ static LV_ATTRIBUTE_LARGE_CONST const uint8_t glyph_bitmap[] = {
 
     /* U+2064 "⁤" */
 
-    /* U+2066 "⁦⁩" */
+    /* U+2066 LEFT-TO-RIGHT ISOLATE */
 
-    /* U+2067 "⁧⁩" */
+    /* U+2067 RIGHT-TO-LEFT ISOLATE */
 
-    /* U+2068 "⁨⁩" */
+    /* U+2068 FIRST STRONG ISOLATE */
 
-    /* U+2069 "⁩" */
+    /* U+2069 POP DIRECTIONAL ISOLATE */
 
     /* U+3000 "　" */
 
