@@ -55,6 +55,7 @@ extern "C" {
 #include "log_system.h"
 #include "log_uploader.h"
 #include "monitor.h"
+#include "font_resource.h"
 
 /* SD card */
 #include "esp_vfs_fat.h"
@@ -77,7 +78,6 @@ void settings_app_register(void);
 static const char *TAG = "NomadCast";
 
 /* CJK font with Montserrat fallback for LV_SYMBOL_* glyphs */
-extern "C" const struct _lv_font_t font_harmony;
 static lv_font_t s_font_harmony_with_fb;  /* mutable copy — allows fallback chaining */
 /* g_cjk_font defined with C linkage (used by lv_page.c etc.) */
 extern "C" { const lv_font_t *g_cjk_font = &s_font_harmony_with_fb; }
@@ -445,10 +445,15 @@ static void board_power_init(void)
 
 static void lvgl_display_init(esp_lcd_panel_handle_t panel)
 {
-    memcpy(&s_font_harmony_with_fb, &font_harmony, sizeof(lv_font_t));
+    lv_init();
+    esp_err_t font_err = font_resource_init();
+    if (font_err != ESP_OK) {
+        ESP_LOGW(TAG, "Font resource unavailable (%s); using built-in emergency font",
+                 esp_err_to_name(font_err));
+    }
+    memcpy(&s_font_harmony_with_fb, font_resource_get(), sizeof(lv_font_t));
     s_font_harmony_with_fb.fallback = &lv_font_montserrat_14;
 
-    lv_init();
     lv_display_t *display = lv_display_create(LCD_W, LCD_H);
     lv_display_set_user_data(display, panel);
     lv_display_set_flush_cb(display, lvgl_flush_cb);

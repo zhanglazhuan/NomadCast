@@ -7,4 +7,6 @@ otadata,  data, ota,      ,         0x2000
 phy_init, data, phy,      ,         0x1000
 factory,  app,  factory,  0x20000,  0x500000
 ota_0,    app,  ota_0,    ,         0x500000
-storage,  data, littlefs, ,         0x5E0000
+# Shared, immutable font resource. App offsets/sizes stay unchanged.
+fonts,    data, 0x40,     0xA20000, 0x300000
+storage,  data, littlefs, 0xD20000, 0x2E0000

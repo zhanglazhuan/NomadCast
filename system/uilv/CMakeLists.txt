@@ -26,7 +26,7 @@ idf_component_register(
         "imgs/24x24/ic_logout.c"
         "imgs/24x24/ic_podcasts.c"
         "imgs/24x24/ic_settings.c"
-        "fonts/font_harmony.c"
+        "fonts/font_resource.c"
         "pinyin_zh_cn.c"
         "imgs/40x40/ic_settings_40x40.c"
         "imgs/40x40/ic_podcasts_40x40.c"
@@ -38,6 +38,10 @@ idf_component_register(
         "imgs/60x60/ic_weather_60x60.c"
         "imgs/16x16/ic_schedule_16x16.c"
         "imgs/16x16/ic_stacks_16x16.c"
-    INCLUDE_DIRS "." "framework" "widgets" "imgs/24x24" "imgs/40x40" "imgs/60x60" "imgs/16x16"
-    REQUIRES lvgl clock events logs
+    INCLUDE_DIRS "." "framework" "widgets" "fonts" "imgs/24x24" "imgs/40x40" "imgs/60x60" "imgs/16x16"
+    REQUIRES lvgl clock events logs esp_partition
 )
+
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    include(fonts/font_resource.cmake)
+endif()
