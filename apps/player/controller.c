@@ -23,6 +23,10 @@ void player_controller_init(struct PlayerApp* app) {
 }
 
 void player_controller_deinit(struct PlayerApp* app) {
+    /* Stop any live playback before tearing the app down — otherwise the ADF
+     * pipeline keeps running after the UI is gone (mirrors radio_controller_deinit). */
+    if (audio_player_is_active()) audio_player_stop();
+
     if (app->controller) {
         free(app->controller);
         app->controller = NULL;

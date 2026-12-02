@@ -35,7 +35,8 @@ typedef struct {
 } LocalPageCtx;
 
 /* Live Local page tracking for download-complete refresh.
- * The event bus has no unregister, so we register once and validate liveness. */
+ * The listener is registered once (guarded by s_evt_registered) and unregistered
+ * by podcast_view_local_deinit() on app stop — see podcast_view_deinit(). */
 static lv_obj_t*     s_local_screen   = NULL;  /* live Local screen, or NULL */
 static LocalPageCtx* s_podcast_local_ctx      = NULL;  /* set in content mode; NULL in hint mode */
 static bool          s_evt_registered = false;
@@ -424,4 +425,16 @@ static lv_obj_t* build_local_page(struct PodcastApp* app, void* user_data) {
 
 void podcast_view_local_init_registry(struct PodcastApp* app) {
     PAGE_REGISTE(app, PAGE_LOCAL, build_local_page);
+}
+
+/* Tear down the once-registered download-complete listener when the app stops.
+ * Like the network/download-task pages, the listener is registered once (guarded
+ * by s_evt_registered) and would otherwise survive the app, firing against a
+ * stale s_local_screen on a later APP_EVENT_DOWNLOAD_COMPLETED.  s_local_screen /
+ * s_podcast_local_ctx are left to the screen's LV_EVENT_DELETE (on_local_page_delete). */
+void podcast_view_local_deinit(void) {
+    if (s_evt_registered) {
+        app_event_unregister(on_download_complete_event);
+        s_evt_registered = false;
+    }
 }

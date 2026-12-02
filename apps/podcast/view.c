@@ -56,6 +56,8 @@ void podcast_view_deinit(struct PodcastApp* app) {
     podcast_view_network_deinit();
     /* Same for the download-task page's singleton refresh timer + listener. */
     podcast_view_download_task_deinit();
+    /* Same for the local page's once-registered download-complete listener. */
+    podcast_view_local_deinit();
     if (app->view) {
         free(app->view->page_nav.registry);
         page_navigator_deinit(&app->view->page_nav);
