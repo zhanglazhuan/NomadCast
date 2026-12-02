@@ -17,6 +17,12 @@ downloads/
 # ── 固件二进制（版本文件保留在 firmware/ 下） ──
 firmware/*.bin
 
+# ── 部署脚本（含本机/服务器路径，仅本地保留，不进 git） ──
+install_env.sh
+start.sh
+restart.sh
+stop.sh
+
 # ── OS 垃圾文件 ──
 .DS_Store
 Thumbs.db
