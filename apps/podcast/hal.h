@@ -1,4 +1,4 @@
-/* ESP-IDF declarations for podcast app — real WiFi from hal_esp.c */
+/* ESP-IDF podcast adapters; WiFi lifecycle belongs to system/wifi. */
 #ifndef PODCAST_HAL_STUB_H
 #define PODCAST_HAL_STUB_H
 #include <stdbool.h>
@@ -7,13 +7,14 @@ extern "C" {
 #endif
 
 /* ── WiFi ────────────────────────────────────────────────────────────────── */
-/* Defined in apps/settings/hal_esp.c — shared by both apps */
+#include "wifi_hal.h"
 bool hal_wifi_is_connected(void);
 int  hal_wifi_get_disconnect_reason(void);
 
 /* ── HTTP client (real impl in http_esp.c via esp_http_client) ──────────── */
 void http_client_init(void);
 void http_client_deinit(void);
+void http_client_cancel_pending(void);
 char *http_get_sync(const char *url, int *status, int *len);
 char *http_get_sync_timeout(const char *url, int *status, int *len, int timeout_ms);
 char *http_post_json_sync(const char *url, const char *json_body, int *status, int *len);

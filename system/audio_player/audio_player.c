@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -108,15 +109,19 @@ typedef struct {
     int duration_sec;           /* true stream duration from the decoder (0 until known) */
     char uri[2600];
     char esp_uri[2600];
-    volatile int volume;
+    _Atomic int volume;
     int speaker_volume;
     int headphone_volume;
     bool output_headphone;
     QueueHandle_t headphone_queue;
     int headphone_last_level;
-} audio_player_state_t;
+    int headphone_candidate;
+    int64_t headphone_changed_us;
+    int64_t headphone_ready_us;
+    bool release_requested;
+} audio_player_ctx_t;
 
-static audio_player_state_t s_player = {
+static audio_player_ctx_t s_audio_player_ctx = {
     .volume = 50,
     .speaker_volume = 50,
     .headphone_volume = 50,
@@ -137,7 +142,7 @@ static audio_element_err_t swvol_process(audio_element_handle_t self,
     int len = audio_element_input(self, buf, buf_sz);
     if (len <= 0) return len;
 
-    int vol = s_player.volume;   /* shared, 0-200 */
+    int vol = s_audio_player_ctx.volume;   /* shared, 0-200 */
     if (vol <= 0)   { memset(buf, 0, len); return audio_element_output(self, buf, len); }
     if (vol == 100) return audio_element_output(self, buf, len);  /* passthrough */
 
@@ -207,7 +212,7 @@ static int http_stream_event_handler(http_stream_event_msg_t *msg)
      * must never leak the key to third parties, so gate strictly on the base
      * URL prefix — same convention as the podcast HTTP client. */
     if (msg->event_id == HTTP_STREAM_PRE_REQUEST) {
-        if (strncmp(s_player.esp_uri, NOMADCAST_SERVER_BASE,
+        if (strncmp(s_audio_player_ctx.esp_uri, NOMADCAST_SERVER_BASE,
                     strlen(NOMADCAST_SERVER_BASE)) == 0) {
             esp_http_client_handle_t hc = (esp_http_client_handle_t)msg->http_client;
             esp_http_client_set_header(hc, "X-Api-Key", NOMADCAST_API_KEY);
@@ -255,12 +260,12 @@ static bool pipeline_build(void)
 {
     /* ── Pipeline ── */
     audio_pipeline_cfg_t pl_cfg = DEFAULT_AUDIO_PIPELINE_CONFIG();
-    s_player.pipeline = audio_pipeline_init(&pl_cfg);
-    if (!s_player.pipeline) { ESP_LOGE(TAG, "pipeline init failed"); return false; }
+    s_audio_player_ctx.pipeline = audio_pipeline_init(&pl_cfg);
+    if (!s_audio_player_ctx.pipeline) { ESP_LOGE(TAG, "pipeline init failed"); return false; }
 
     /* ── Reader: fatfs (SD) or http ── */
     audio_element_handle_t reader = NULL;
-    if (strncmp(s_player.esp_uri, "http", 4) == 0) {
+    if (strncmp(s_audio_player_ctx.esp_uri, "http", 4) == 0) {
         http_stream_cfg_t http = HTTP_STREAM_CFG_DEFAULT();
         http.type = AUDIO_STREAM_READER;
         http.crt_bundle_attach = esp_crt_bundle_attach;
@@ -292,18 +297,18 @@ static bool pipeline_build(void)
         reader = fatfs_stream_init(&fs);
     }
     if (!reader) { ESP_LOGE(TAG, "reader init failed"); goto fail; }
-    audio_element_set_uri(reader, s_player.esp_uri);
-    audio_pipeline_register(s_player.pipeline, reader, "reader");
+    audio_element_set_uri(reader, s_audio_player_ctx.esp_uri);
+    audio_pipeline_register(s_audio_player_ctx.pipeline, reader, "reader");
 
     /* ── Decoder (auto-detect format) ── */
     audio_element_handle_t decoder = create_decoder();
     if (!decoder) { ESP_LOGE(TAG, "decoder init failed"); goto fail; }
-    audio_pipeline_register(s_player.pipeline, decoder, "decoder");
+    audio_pipeline_register(s_audio_player_ctx.pipeline, decoder, "decoder");
 
     /* ── Software volume filter ── */
-    s_player.softvol = swvol_create();
-    if (!s_player.softvol) { ESP_LOGE(TAG, "softvol init failed"); goto fail; }
-    audio_pipeline_register(s_player.pipeline, s_player.softvol, "softvol");
+    s_audio_player_ctx.softvol = swvol_create();
+    if (!s_audio_player_ctx.softvol) { ESP_LOGE(TAG, "softvol init failed"); goto fail; }
+    audio_pipeline_register(s_audio_player_ctx.pipeline, s_audio_player_ctx.softvol, "softvol");
 
     /* ── I2S output ── */
     i2s_stream_cfg_t i2s = I2S_STREAM_CFG_DEFAULT();
@@ -314,73 +319,73 @@ static bool pipeline_build(void)
     i2s.std_cfg.gpio_cfg.dout = I2S_DOUT;
     i2s.std_cfg.gpio_cfg.din  = I2S_GPIO_UNUSED;
     i2s.std_cfg.gpio_cfg.mclk = I2S_MCLK;   /* feed ES8156 a stable master clock */
-    s_player.i2s = i2s_stream_init(&i2s);
-    if (!s_player.i2s) { ESP_LOGE(TAG, "i2s init failed"); goto fail; }
-    audio_pipeline_register(s_player.pipeline, s_player.i2s, "i2s");
+    s_audio_player_ctx.i2s = i2s_stream_init(&i2s);
+    if (!s_audio_player_ctx.i2s) { ESP_LOGE(TAG, "i2s init failed"); goto fail; }
+    audio_pipeline_register(s_audio_player_ctx.pipeline, s_audio_player_ctx.i2s, "i2s");
 
     /* ── Link: reader → decoder → softvol → i2s ── */
     const char *tags[] = {"reader", "decoder", "softvol", "i2s"};
-    if (audio_pipeline_link(s_player.pipeline, tags, 4) != ESP_OK) {
+    if (audio_pipeline_link(s_audio_player_ctx.pipeline, tags, 4) != ESP_OK) {
         ESP_LOGE(TAG, "pipeline link failed"); goto fail;
     }
 
     /* The decoder only knows the stream format after parsing its header.
      * Keep a listener attached so the main loop can apply that format to I2S. */
     audio_event_iface_cfg_t event_cfg = AUDIO_EVENT_IFACE_DEFAULT_CFG();
-    s_player.events = audio_event_iface_init(&event_cfg);
-    if (!s_player.events) {
+    s_audio_player_ctx.events = audio_event_iface_init(&event_cfg);
+    if (!s_audio_player_ctx.events) {
         ESP_LOGE(TAG, "audio event interface init failed"); goto fail;
     }
-    if (audio_pipeline_set_listener(s_player.pipeline, s_player.events) != ESP_OK) {
+    if (audio_pipeline_set_listener(s_audio_player_ctx.pipeline, s_audio_player_ctx.events) != ESP_OK) {
         ESP_LOGE(TAG, "pipeline listener setup failed"); goto fail;
     }
 
     return true;
 
 fail:
-    if (s_player.events) {
-        if (s_player.pipeline) audio_pipeline_remove_listener(s_player.pipeline);
-        audio_event_iface_destroy(s_player.events);
-        s_player.events = NULL;
+    if (s_audio_player_ctx.events) {
+        if (s_audio_player_ctx.pipeline) audio_pipeline_remove_listener(s_audio_player_ctx.pipeline);
+        audio_event_iface_destroy(s_audio_player_ctx.events);
+        s_audio_player_ctx.events = NULL;
     }
-    if (s_player.pipeline) { audio_pipeline_deinit(s_player.pipeline); s_player.pipeline = NULL; }
-    s_player.i2s    = NULL;
-    s_player.softvol = NULL;
+    if (s_audio_player_ctx.pipeline) { audio_pipeline_deinit(s_audio_player_ctx.pipeline); s_audio_player_ctx.pipeline = NULL; }
+    s_audio_player_ctx.i2s    = NULL;
+    s_audio_player_ctx.softvol = NULL;
     return false;
 }
 
 static void pipeline_teardown(void)
 {
-    if (s_player.pipeline) {
-        audio_pipeline_stop(s_player.pipeline);
+    if (s_audio_player_ctx.pipeline) {
+        audio_pipeline_stop(s_audio_player_ctx.pipeline);
         /* Bounded wait: a stuck decoder task may never report STOPPED, and the
          * default audio_pipeline_wait_for_stop() blocks with portMAX_DELAY,
          * freezing the UI. Time out after 2s and let audio_pipeline_deinit()
          * force-delete the zombie task below. */
-        audio_pipeline_wait_for_stop_with_ticks(s_player.pipeline, pdMS_TO_TICKS(2000));
-        if (s_player.events) audio_pipeline_remove_listener(s_player.pipeline);
+        audio_pipeline_wait_for_stop_with_ticks(s_audio_player_ctx.pipeline, pdMS_TO_TICKS(2000));
+        if (s_audio_player_ctx.events) audio_pipeline_remove_listener(s_audio_player_ctx.pipeline);
     }
-    if (s_player.events) {
-        audio_event_iface_destroy(s_player.events);
-        s_player.events = NULL;
+    if (s_audio_player_ctx.events) {
+        audio_event_iface_destroy(s_audio_player_ctx.events);
+        s_audio_player_ctx.events = NULL;
     }
-    if (s_player.pipeline) {
-        audio_pipeline_deinit(s_player.pipeline);
-        s_player.pipeline = NULL;
+    if (s_audio_player_ctx.pipeline) {
+        audio_pipeline_deinit(s_audio_player_ctx.pipeline);
+        s_audio_player_ctx.pipeline = NULL;
     }
-    s_player.i2s    = NULL;
-    s_player.softvol = NULL;
-    s_player.playing   = false;
+    s_audio_player_ctx.i2s    = NULL;
+    s_audio_player_ctx.softvol = NULL;
+    s_audio_player_ctx.playing   = false;
 }
 
 static void build_resume_uri(char *out, size_t out_sz)
 {
-    if (s_player.resume_sec <= 0 || strncmp(s_player.uri, "http", 4) != 0) {
-        snprintf(out, out_sz, "%s", s_player.uri);
+    if (s_audio_player_ctx.resume_sec <= 0 || strncmp(s_audio_player_ctx.uri, "http", 4) != 0) {
+        snprintf(out, out_sz, "%s", s_audio_player_ctx.uri);
         return;
     }
-    snprintf(out, out_sz, "%s%sstart=%d", s_player.uri,
-             strchr(s_player.uri, '?') ? "&" : "?", s_player.resume_sec);
+    snprintf(out, out_sz, "%s%sstart=%d", s_audio_player_ctx.uri,
+             strchr(s_audio_player_ctx.uri, '?') ? "&" : "?", s_audio_player_ctx.resume_sec);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -393,13 +398,13 @@ bool audio_player_init(void) {
     if (s_device_id[0] == '\0')
         flash_get_device_id(s_device_id, sizeof(s_device_id));
 
-    if (s_player.initialized) return true;
+    if (s_audio_player_ctx.initialized) return true;
     gpio_config_t out = { .pin_bit_mask = BIT64(PIN_AP_EN), .mode = GPIO_MODE_OUTPUT };
     gpio_config(&out);
     /* Amp LEVEL is owned by audio_player_headphone_detect_init() — do NOT
      * force HIGH here, or a boot-inserted headphone would be overridden back
      * to speaker on the first play(). */
-    s_player.initialized = true;
+    s_audio_player_ctx.initialized = true;
     ESP_LOGI(TAG, "amp GPIO ready (HT6872)");
     return true;
 }
@@ -412,30 +417,18 @@ bool audio_player_init(void) {
 #define HP_DEBOUNCE_MS 50
 
 
-/* Require the level to be stable for HP_DEBOUNCE_MS before returning. */
-static int hp_debounced_level(void)
-{
-    int level = gpio_get_level(PIN_HP_DET);
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(HP_DEBOUNCE_MS));
-        int l = gpio_get_level(PIN_HP_DET);
-        if (l == level) return level;
-        level = l;   /* still bouncing — restart the timer */
-    }
-}
-
 /* Inserted (level 1) → mute speaker; removed (level 0) → speaker on. */
 static void hp_apply_routing(int level)
 {
-    s_player.output_headphone = level != 0;
+    s_audio_player_ctx.output_headphone = level != 0;
     gpio_set_level(PIN_AP_EN, level ? 0 : 1);
-    s_player.volume = s_player.output_headphone ? s_player.headphone_volume : s_player.speaker_volume;
+    s_audio_player_ctx.volume = s_audio_player_ctx.output_headphone ? s_audio_player_ctx.headphone_volume : s_audio_player_ctx.speaker_volume;
     /* Apply the channel-specific remembered level without rewriting NVS. */
-    int hw_limit = s_player.output_headphone ? 100 : 40;
-    int hw_vol = s_player.volume > hw_limit ? hw_limit : s_player.volume;
-    if (s_player.codec) {
+    int hw_limit = s_audio_player_ctx.output_headphone ? 100 : 40;
+    int hw_vol = s_audio_player_ctx.volume > hw_limit ? hw_limit : s_audio_player_ctx.volume;
+    if (s_audio_player_ctx.codec) {
         int reg = 0x1F + hw_vol * (0xBF - 0x1F) / 100;
-        es8156_write_reg(s_player.codec, 0x14, (uint8_t)reg);
+        es8156_write_reg(s_audio_player_ctx.codec, 0x14, (uint8_t)reg);
     }
     ESP_LOGI(TAG, "headphone %s → speaker %s",
              level ? "INSERTED" : "REMOVED", level ? "OFF" : "ON");
@@ -444,34 +437,33 @@ static void hp_apply_routing(int level)
 static void IRAM_ATTR hp_isr_handler(void *arg)
 {
     uint32_t pin = (uint32_t)(uintptr_t)arg;
-    xQueueSendFromISR(s_player.headphone_queue, &pin, NULL);
+    xQueueSendFromISR(s_audio_player_ctx.headphone_queue, &pin, NULL);
 }
 
-static void hp_detect_task(void *arg)
+/* Debounce on the owner task; no separate task can change codec/player state. */
+static void hp_detect_process(void)
 {
-    (void)arg;
-
-    /* Wait for the detect circuit to settle after power-up, take the stable
-     * level as the baseline, then drain any edges queued during startup. */
-    vTaskDelay(pdMS_TO_TICKS(1500));
-    int level = hp_debounced_level();
-    s_player.headphone_last_level = level;
-    hp_apply_routing(level);
-
+    if (!s_audio_player_ctx.headphone_queue) return;
     uint32_t pin;
-    while (xQueueReceive(s_player.headphone_queue, &pin, portMAX_DELAY) == pdTRUE) {
-        if (pin != (uint32_t)PIN_HP_DET) continue;
-        level = hp_debounced_level();
-        if (level != s_player.headphone_last_level) {
-            s_player.headphone_last_level = level;
-            hp_apply_routing(level);
-        }
+    while (xQueueReceive(s_audio_player_ctx.headphone_queue, &pin, 0) == pdTRUE) {}
+    int64_t now = esp_timer_get_time();
+    int level = gpio_get_level(PIN_HP_DET);
+    if (level != s_audio_player_ctx.headphone_candidate) {
+        s_audio_player_ctx.headphone_candidate = level;
+        s_audio_player_ctx.headphone_changed_us = now;
+    }
+    if (now >= s_audio_player_ctx.headphone_ready_us &&
+        now - s_audio_player_ctx.headphone_changed_us >= HP_DEBOUNCE_MS * 1000 &&
+        level != s_audio_player_ctx.headphone_last_level) {
+        s_audio_player_ctx.headphone_last_level = level;
+        hp_apply_routing(level);
     }
 }
 
 void audio_player_headphone_detect_init(void)
 {
-    /* Amp enable as output — its level is owned by hp_detect_task. */
+    if (s_audio_player_ctx.headphone_queue) return;
+    /* Amp/codec routing is owned by audio_player_process(). */
     gpio_config_t amp = { .pin_bit_mask = BIT64(PIN_AP_EN), .mode = GPIO_MODE_OUTPUT };
     gpio_config(&amp);
 
@@ -485,8 +477,8 @@ void audio_player_headphone_detect_init(void)
     };
     gpio_config(&hp);
 
-    s_player.headphone_queue = xQueueCreate(4, sizeof(uint32_t));
-    if (!s_player.headphone_queue) {
+    s_audio_player_ctx.headphone_queue = xQueueCreate(4, sizeof(uint32_t));
+    if (!s_audio_player_ctx.headphone_queue) {
         ESP_LOGE(TAG, "headphone detect: queue alloc failed");
         return;
     }
@@ -498,7 +490,9 @@ void audio_player_headphone_detect_init(void)
     }
     gpio_isr_handler_add(PIN_HP_DET, hp_isr_handler, (void *)(uintptr_t)PIN_HP_DET);
 
-    xTaskCreate(hp_detect_task, "hp_detect", 4096, NULL, 5, NULL);
+    s_audio_player_ctx.headphone_candidate = gpio_get_level(PIN_HP_DET);
+    s_audio_player_ctx.headphone_changed_us = esp_timer_get_time();
+    s_audio_player_ctx.headphone_ready_us = s_audio_player_ctx.headphone_changed_us + 1500000;
     ESP_LOGI(TAG, "headphone detect ready (GPIO%d → amp GPIO%d)",
              PIN_HP_DET, PIN_AP_EN);
 }
@@ -510,25 +504,25 @@ static void capture_position(void) {
      * start of THIS pipeline, so add base_sec — the resume offset — to get the
      * absolute track position (a resumed file otherwise reports 0 at its 9s
      * point, making the progress bar count up from 0 instead of resuming). */
-    if (s_player.i2s) {
+    if (s_audio_player_ctx.i2s) {
         audio_element_info_t info = {0};
-        if (audio_element_getinfo(s_player.i2s, &info) == ESP_OK && info.sample_rates) {
-            s_player.resume_sec = s_player.base_sec +
+        if (audio_element_getinfo(s_audio_player_ctx.i2s, &info) == ESP_OK && info.sample_rates) {
+            s_audio_player_ctx.resume_sec = s_audio_player_ctx.base_sec +
                 (int)(info.byte_pos / (info.sample_rates *
                                        info.channels * (info.bits / 8)));
-            s_player.last_time_sec = s_player.resume_sec;
+            s_audio_player_ctx.last_time_sec = s_audio_player_ctx.resume_sec;
         }
     }
     /* Compressed byte offset from the READER (file position) — reliably tracked
      * by fatfs_stream via audio_element_update_byte_pos. The decoder's byte_pos
      * is NOT advanced by audio_element_input, so it can't be used for seeking. */
-    s_player.resume_byte = 0;
+    s_audio_player_ctx.resume_byte = 0;
     audio_element_handle_t reader =
-        audio_pipeline_get_el_by_tag(s_player.pipeline, "reader");
+        audio_pipeline_get_el_by_tag(s_audio_player_ctx.pipeline, "reader");
     if (reader) {
         audio_element_info_t info = {0};
         if (audio_element_getinfo(reader, &info) == ESP_OK) {
-            s_player.resume_byte = info.byte_pos;
+            s_audio_player_ctx.resume_byte = info.byte_pos;
         }
     }
 }
@@ -644,18 +638,18 @@ static bool align_adts_frame(const char *path, int64_t *byte_pos) {
     return false;
 }
 
-/* Seek a freshly-built local-file pipeline forward to s_player.resume_byte.
+/* Seek a freshly-built local-file pipeline forward to s_audio_player_ctx.resume_byte.
  * The auto-detect decoder must first read the container header to pick the
  * codec, so the reader opens at position 0, the decoder consumes the header,
  * and only then do we drop the buffered header bytes and seek the reader. */
 static void apply_local_byte_seek(void) {
-    if (s_player.resume_byte <= 0) return;
-    if (strncmp(s_player.esp_uri, "http", 4) == 0) return;
+    if (s_audio_player_ctx.resume_byte <= 0) return;
+    if (strncmp(s_audio_player_ctx.esp_uri, "http", 4) == 0) return;
 
     /* Route by sniffed CONTENT, not the on-SD extension (the downloader names
      * every file `.aac`, but a remux-failure fallback leaves MP4 or MP3 bytes
      * under that name). */
-    local_codec_t codec = sniff_local_codec(s_player.uri);
+    local_codec_t codec = sniff_local_codec(s_audio_player_ctx.uri);
 
     /* MP4 containers (M4A/MP4/M4B): ADF's precompiled AAC decoder is a
      * positional stream parser — frame boundaries come from the moov sample
@@ -665,13 +659,13 @@ static void apply_local_byte_seek(void) {
      * produced.  The codec lib exposes no seek API, so byte-offset resume is
      * unsupported for these files — play from the start instead. */
     if (codec == LOCAL_CODEC_MP4 ||
-        path_has_ext(s_player.uri, ".m4a") ||
-        path_has_ext(s_player.uri, ".mp4") ||
-        path_has_ext(s_player.uri, ".m4b")) {
+        path_has_ext(s_audio_player_ctx.uri, ".m4a") ||
+        path_has_ext(s_audio_player_ctx.uri, ".mp4") ||
+        path_has_ext(s_audio_player_ctx.uri, ".m4b")) {
         ESP_LOGI(TAG, "resume: %s is MP4 (byte-seek unsupported), play from 0",
-                 s_player.uri);
-        s_player.resume_byte = 0;
-        s_player.resume_sec  = 0;
+                 s_audio_player_ctx.uri);
+        s_audio_player_ctx.resume_byte = 0;
+        s_audio_player_ctx.resume_sec  = 0;
         return;
     }
 
@@ -682,17 +676,17 @@ static void apply_local_byte_seek(void) {
      * frame.  If no boundary is found (corrupt / non-ADTS content), play from
      * the start rather than stall. */
     if (codec == LOCAL_CODEC_ADTS) {
-        int64_t aligned = s_player.resume_byte;
-        if (align_adts_frame(s_player.uri, &aligned)) {
-            if (aligned != s_player.resume_byte)
+        int64_t aligned = s_audio_player_ctx.resume_byte;
+        if (align_adts_frame(s_audio_player_ctx.uri, &aligned)) {
+            if (aligned != s_audio_player_ctx.resume_byte)
                 ESP_LOGI(TAG, "resume: ADTS frame aligned %lld -> %lld",
-                         (long long)s_player.resume_byte, (long long)aligned);
-            s_player.resume_byte = aligned;
+                         (long long)s_audio_player_ctx.resume_byte, (long long)aligned);
+            s_audio_player_ctx.resume_byte = aligned;
         } else {
             ESP_LOGW(TAG, "resume: no ADTS boundary near %lld, play from 0",
-                     (long long)s_player.resume_byte);
-            s_player.resume_byte = 0;
-            s_player.resume_sec  = 0;
+                     (long long)s_audio_player_ctx.resume_byte);
+            s_audio_player_ctx.resume_byte = 0;
+            s_audio_player_ctx.resume_sec  = 0;
         }
     }
 
@@ -701,8 +695,8 @@ static void apply_local_byte_seek(void) {
      * too, and resetting to 0 for an unknown-but-seekable format would lose the
      * resume position for no reason. */
 
-    audio_element_handle_t reader  = audio_pipeline_get_el_by_tag(s_player.pipeline, "reader");
-    audio_element_handle_t decoder = audio_pipeline_get_el_by_tag(s_player.pipeline, "decoder");
+    audio_element_handle_t reader  = audio_pipeline_get_el_by_tag(s_audio_player_ctx.pipeline, "reader");
+    audio_element_handle_t decoder = audio_pipeline_get_el_by_tag(s_audio_player_ctx.pipeline, "decoder");
     if (!reader || !decoder) return;
 
     /* Wait until the decoder has finished opening (state RUNNING), so the
@@ -722,7 +716,7 @@ static void apply_local_byte_seek(void) {
     audio_element_reset_input_ringbuf(decoder);
     audio_element_info_t info = {0};
     audio_element_getinfo(reader, &info);
-    info.byte_pos = s_player.resume_byte;
+    info.byte_pos = s_audio_player_ctx.resume_byte;
     audio_element_setinfo(reader, &info);
     audio_element_resume(reader, 0.0f, portMAX_DELAY);
 }
@@ -732,18 +726,18 @@ static void apply_local_byte_seek(void) {
  * stop()/pause() on the LVGL/app task (never an ADF element task). */
 static void persist_position_if_local(void) {
     if (!audio_player_is_local_source()) return;
-    if (s_player.resume_byte <= 0) return;
+    if (s_audio_player_ctx.resume_byte <= 0) return;
 
     /* Finished (within 3s of the end): drop the entry so the next play starts
      * from 0 rather than seeking to a byte offset at EOF. */
-    if (s_player.duration_sec > 0 &&
-        s_player.resume_sec >= s_player.duration_sec - 3) {
-        play_history_remove(s_player.uri);
+    if (s_audio_player_ctx.duration_sec > 0 &&
+        s_audio_player_ctx.resume_sec >= s_audio_player_ctx.duration_sec - 3) {
+        play_history_remove(s_audio_player_ctx.uri);
         play_history_save();
         return;
     }
 
-    play_history_upsert(s_player.uri, s_player.resume_byte, s_player.resume_sec);
+    play_history_upsert(s_audio_player_ctx.uri, s_audio_player_ctx.resume_byte, s_audio_player_ctx.resume_sec);
     play_history_save();
 }
 
@@ -812,8 +806,8 @@ static bool seek_linear_estimate(const char *path, int target_sec, int duration_
 }
 
 bool audio_player_seek_to_sec(int target_sec, int duration_hint) {
-    if (!s_player.pipeline || target_sec < 0) return false;
-    if (!s_player.uri[0]) return false;
+    if (!s_audio_player_ctx.pipeline || target_sec < 0) return false;
+    if (!s_audio_player_ctx.uri[0]) return false;
 
     const bool local = audio_player_is_local_source();
 
@@ -821,7 +815,7 @@ bool audio_player_seek_to_sec(int target_sec, int duration_hint) {
      * (the player page already knows the real length from the local-library
      * cache / feed).  ADTS streams carry no duration in-band, so the decoder
      * may report 0 — without the hint a linear (no-index) seek would fail. */
-    int dur = s_player.duration_sec > 0 ? s_player.duration_sec : duration_hint;
+    int dur = s_audio_player_ctx.duration_sec > 0 ? s_audio_player_ctx.duration_sec : duration_hint;
 
     /* Clamp to just short of the end so a drag to the last second doesn't land
      * at EOF (the reader seek would then fail and reset to 0). */
@@ -830,60 +824,60 @@ bool audio_player_seek_to_sec(int target_sec, int duration_hint) {
 
     if (local) {
         /* Local file: resolve the target second to a compressed byte offset. */
-        local_codec_t codec = sniff_local_codec(s_player.uri);
+        local_codec_t codec = sniff_local_codec(s_audio_player_ctx.uri);
         if (codec == LOCAL_CODEC_MP4 ||
-            path_has_ext(s_player.uri, ".m4a") ||
-            path_has_ext(s_player.uri, ".mp4") ||
-            path_has_ext(s_player.uri, ".m4b")) {
-            ESP_LOGW(TAG, "seek: %s is MP4 — byte seek unsupported", s_player.uri);
+            path_has_ext(s_audio_player_ctx.uri, ".m4a") ||
+            path_has_ext(s_audio_player_ctx.uri, ".mp4") ||
+            path_has_ext(s_audio_player_ctx.uri, ".m4b")) {
+            ESP_LOGW(TAG, "seek: %s is MP4 — byte seek unsupported", s_audio_player_ctx.uri);
             return false;
         }
 
         int64_t byte = -1;
-        if (codec == LOCAL_CODEC_ADTS && seek_index_resolve(s_player.uri, target_sec, &byte)) {
+        if (codec == LOCAL_CODEC_ADTS && seek_index_resolve(s_audio_player_ctx.uri, target_sec, &byte)) {
             ESP_LOGI(TAG, "seek: index %ds → byte %lld", target_sec, (long long)byte);
-        } else if (seek_linear_estimate(s_player.uri, target_sec, dur, &byte)) {
+        } else if (seek_linear_estimate(s_audio_player_ctx.uri, target_sec, dur, &byte)) {
             ESP_LOGI(TAG, "seek: linear %ds → byte %lld", target_sec, (long long)byte);
         } else {
             ESP_LOGW(TAG, "seek: cannot resolve %ds (no index, dur=%d)", target_sec, dur);
             return false;
         }
-        s_player.resume_byte = byte;
-        s_player.resume_sec  = target_sec;
+        s_audio_player_ctx.resume_byte = byte;
+        s_audio_player_ctx.resume_sec  = target_sec;
     } else {
         /* Network stream: seek by server-side time — rebuild the URI with a
          * `start=N` query param (the proxy/transcoder starts from that second). */
-        s_player.resume_byte = 0;
-        s_player.resume_sec  = target_sec;
+        s_audio_player_ctx.resume_byte = 0;
+        s_audio_player_ctx.resume_sec  = target_sec;
         ESP_LOGI(TAG, "seek: stream %ds (start param)", target_sec);
     }
 
     /* The codec has no in-place flush/seek, so this is a full teardown + fresh
      * decode-state build — the ~100-300ms seek cost (same as resume-rebuild). */
-    if (s_player.pipeline) pipeline_teardown();
+    if (s_audio_player_ctx.pipeline) pipeline_teardown();
 
     /* For a network seek, re-apply the `start=` param before rebuilding. */
     if (!local) {
-        char resume_uri[sizeof(s_player.esp_uri)];
+        char resume_uri[sizeof(s_audio_player_ctx.esp_uri)];
         build_resume_uri(resume_uri, sizeof(resume_uri));
-        to_esp_uri(resume_uri, s_player.esp_uri, sizeof(s_player.esp_uri));
+        to_esp_uri(resume_uri, s_audio_player_ctx.esp_uri, sizeof(s_audio_player_ctx.esp_uri));
     }
 
     if (!pipeline_build()) return false;
-    audio_pipeline_run(s_player.pipeline);
+    audio_pipeline_run(s_audio_player_ctx.pipeline);
     if (local) apply_local_byte_seek();
-    s_player.base_sec      = s_player.resume_sec;
-    s_player.last_time_sec = s_player.resume_sec;
-    s_player.released      = false;
-    s_player.playing       = true;
+    s_audio_player_ctx.base_sec      = s_audio_player_ctx.resume_sec;
+    s_audio_player_ctx.last_time_sec = s_audio_player_ctx.resume_sec;
+    s_audio_player_ctx.released      = false;
+    s_audio_player_ctx.playing       = true;
 
     if (local) {
-        play_history_upsert(s_player.uri, s_player.resume_byte, s_player.resume_sec);
+        play_history_upsert(s_audio_player_ctx.uri, s_audio_player_ctx.resume_byte, s_audio_player_ctx.resume_sec);
         play_history_save();
     }
 
     log_memory("seek");
-    ESP_LOGI(TAG, "seeked to %ds (byte %lld)", target_sec, (long long)s_player.resume_byte);
+    ESP_LOGI(TAG, "seeked to %ds (byte %lld)", target_sec, (long long)s_audio_player_ctx.resume_byte);
     return true;
 }
 
@@ -891,12 +885,18 @@ bool audio_player_seek_to_sec(int target_sec, int duration_hint) {
 
 void audio_player_process(void)
 {
-    if (!s_player.events || !s_player.pipeline) return;
+    hp_detect_process();
+    if (__atomic_exchange_n(&s_audio_player_ctx.release_requested, false, __ATOMIC_ACQ_REL) &&
+        s_audio_player_ctx.pipeline && !s_audio_player_ctx.playing &&
+        (audio_player_is_local_source() || audio_player_memory_pressure())) {
+        audio_player_release();
+    }
+    if (!s_audio_player_ctx.events || !s_audio_player_ctx.pipeline) return;
 
     audio_event_iface_msg_t message;
-    while (audio_event_iface_listen(s_player.events, &message, 0) == ESP_OK) {
+    while (audio_event_iface_listen(s_audio_player_ctx.events, &message, 0) == ESP_OK) {
         audio_element_handle_t decoder =
-            audio_pipeline_get_el_by_tag(s_player.pipeline, "decoder");
+            audio_pipeline_get_el_by_tag(s_audio_player_ctx.pipeline, "decoder");
         if (message.source_type != AUDIO_ELEMENT_TYPE_ELEMENT ||
             message.source != (void *)decoder ||
             message.cmd != AEL_MSG_CMD_REPORT_MUSIC_INFO) {
@@ -905,9 +905,9 @@ void audio_player_process(void)
 
         audio_element_info_t info = {0};
         esp_err_t err = audio_element_getinfo(decoder, &info);
-        if (err == ESP_OK) audio_element_setinfo(s_player.i2s, &info);
+        if (err == ESP_OK) audio_element_setinfo(s_audio_player_ctx.i2s, &info);
         if (err == ESP_OK) {
-            err = i2s_stream_set_clk(s_player.i2s, info.sample_rates,
+            err = i2s_stream_set_clk(s_audio_player_ctx.i2s, info.sample_rates,
                                      info.bits, info.channels);
         }
         if (err == ESP_OK) {
@@ -934,7 +934,7 @@ void audio_player_process(void)
         ESP_LOGI(TAG, "info: dur_ms=%d total=%lld pos=%lld bps=%d rate=%d ch=%d bits=%d -> %ds",
                  info.duration, (long long)info.total_bytes, (long long)info.byte_pos,
                  info.bps, info.sample_rates, info.channels, info.bits, d);
-        if (d > 0) s_player.duration_sec = d;
+        if (d > 0) s_audio_player_ctx.duration_sec = d;
     }
 }
 
@@ -942,36 +942,36 @@ bool audio_player_play(const char *url) {
     if (!url || !url[0]) return false;
 
     /* If same URL was released (download stole memory), resume from saved position */
-    if (s_player.released && strcmp(url, s_player.uri) == 0) {
-        ESP_LOGI(TAG, "play: resume after release (byte %lld)", s_player.resume_byte);
+    if (s_audio_player_ctx.released && strcmp(url, s_audio_player_ctx.uri) == 0) {
+        ESP_LOGI(TAG, "play: resume after release (byte %lld)", s_audio_player_ctx.resume_byte);
         audio_player_pause(false);   /* rebuild + seek to saved position */
-        return s_player.playing;
+        return s_audio_player_ctx.playing;
     }
 
     /* Record the currently-playing file before switching away to the new one.
      * Without this, playing B right after A drops A's resume position from the
      * history — the switch path never went through stop()/pause(true). */
-    if (s_player.pipeline) {
+    if (s_audio_player_ctx.pipeline) {
         capture_position();
         persist_position_if_local();
     }
 
     pipeline_teardown();
-    s_player.released      = false;
-    s_player.resume_sec    = 0;
-    s_player.resume_byte   = 0;
-    s_player.last_time_sec = 0;
-    s_player.base_sec      = 0;
-    s_player.duration_sec  = 0;
-    to_esp_uri(url, s_player.esp_uri, sizeof(s_player.esp_uri));
-    strncpy(s_player.uri, url, sizeof(s_player.uri) - 1);
+    s_audio_player_ctx.released      = false;
+    s_audio_player_ctx.resume_sec    = 0;
+    s_audio_player_ctx.resume_byte   = 0;
+    s_audio_player_ctx.last_time_sec = 0;
+    s_audio_player_ctx.base_sec      = 0;
+    s_audio_player_ctx.duration_sec  = 0;
+    to_esp_uri(url, s_audio_player_ctx.esp_uri, sizeof(s_audio_player_ctx.esp_uri));
+    strncpy(s_audio_player_ctx.uri, url, sizeof(s_audio_player_ctx.uri) - 1);
 
     /* Resume a previously-played local file from its saved byte offset. */
     if (audio_player_is_local_source()) {
         play_history_entry_t e;
         if (play_history_find(url, &e) && e.resume_byte > 0) {
-            s_player.resume_byte = e.resume_byte;
-            s_player.resume_sec  = e.resume_sec;
+            s_audio_player_ctx.resume_byte = e.resume_byte;
+            s_audio_player_ctx.resume_sec  = e.resume_sec;
             ESP_LOGI(TAG, "play: resume from history (byte %lld, ~%ds)",
                      (long long)e.resume_byte, e.resume_sec);
         }
@@ -979,26 +979,26 @@ bool audio_player_play(const char *url) {
 
     if (!pipeline_build()) return false;
 
-    audio_pipeline_run(s_player.pipeline);
+    audio_pipeline_run(s_audio_player_ctx.pipeline);
     apply_local_byte_seek();
     /* The I2S position counts from 0 regardless of where the reader was seeked,
      * so record the resume offset as the base and add it to every position read
      * (get_position_sec/capture_position) to report the absolute track time. */
-    s_player.base_sec      = s_player.resume_sec;
-    s_player.last_time_sec = s_player.resume_sec;
-    s_player.playing = true;
+    s_audio_player_ctx.base_sec      = s_audio_player_ctx.resume_sec;
+    s_audio_player_ctx.last_time_sec = s_audio_player_ctx.resume_sec;
+    s_audio_player_ctx.playing = true;
 
     /* Record the new file immediately so it appears in "最近播放" even before
      * any stop/pause, and so a resumed file moves back to the top of the list.
      * For a fresh play resume_byte is 0 (list shows 0:00); stop/pause/switch
      * later overwrite it with the real position. */
     if (audio_player_is_local_source()) {
-        play_history_upsert(url, s_player.resume_byte, s_player.resume_sec);
+        play_history_upsert(url, s_audio_player_ctx.resume_byte, s_audio_player_ctx.resume_sec);
         play_history_save();
     }
 
     log_memory("play");
-    ESP_LOGI(TAG, "play: %s", s_player.esp_uri);
+    ESP_LOGI(TAG, "play: %s", s_audio_player_ctx.esp_uri);
     return true;
 }
 
@@ -1006,16 +1006,16 @@ void audio_player_stop(void) {
     capture_position();
     persist_position_if_local();
     pipeline_teardown();
-    s_player.released    = false;
-    s_player.resume_sec  = 0;
-    s_player.resume_byte = 0;
-    s_player.base_sec    = 0;
-    s_player.duration_sec = 0;
+    s_audio_player_ctx.released    = false;
+    s_audio_player_ctx.resume_sec  = 0;
+    s_audio_player_ctx.resume_byte = 0;
+    s_audio_player_ctx.base_sec    = 0;
+    s_audio_player_ctx.duration_sec = 0;
 }
 
 void audio_player_pause(bool pause) {
     if (pause) {
-        if (!s_player.pipeline) return;
+        if (!s_audio_player_ctx.pipeline) return;
         capture_position();          /* save decoder byte offset + i2s time */
         persist_position_if_local();
         /* Pause only the sink.  ADF's pipeline pause propagates a reset-like
@@ -1023,7 +1023,7 @@ void audio_player_pause(bool pause) {
          * detection at a compressed offset and can fail with decoder error 560.
          * Leaving reader/decoder blocked on their ring buffers preserves the
          * exact decode state and keeps resume in place. */
-        esp_err_t err = s_player.i2s ? audio_element_pause(s_player.i2s) : ESP_FAIL;
+        esp_err_t err = s_audio_player_ctx.i2s ? audio_element_pause(s_audio_player_ctx.i2s) : ESP_FAIL;
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "pause failed: %s", esp_err_to_name(err));
             return;
@@ -1031,93 +1031,98 @@ void audio_player_pause(bool pause) {
         /* Keep the reader/decoder and their container state alive.  Rebuilding
          * an M4A pipeline and seeking to a compressed byte offset can land in
          * the middle of an atom/frame and produces decoder error 560/noise. */
-        s_player.released = false;
-        s_player.playing  = false;
+        s_audio_player_ctx.released = false;
+        s_audio_player_ctx.playing  = false;
         log_memory("pause");
-        ESP_LOGI(TAG, "paused in place (byte %lld, ~%ds)", s_player.resume_byte, s_player.resume_sec);
+        ESP_LOGI(TAG, "paused in place (byte %lld, ~%ds)", s_audio_player_ctx.resume_byte, s_audio_player_ctx.resume_sec);
     } else {
-        if (s_player.pipeline && !s_player.playing && !s_player.released) {
-            esp_err_t err = s_player.i2s ? audio_element_resume(s_player.i2s, 0.0f,
+        if (s_audio_player_ctx.pipeline && !s_audio_player_ctx.playing && !s_audio_player_ctx.released) {
+            esp_err_t err = s_audio_player_ctx.i2s ? audio_element_resume(s_audio_player_ctx.i2s, 0.0f,
                                                              portMAX_DELAY) : ESP_FAIL;
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "resume failed: %s", esp_err_to_name(err));
                 return;
             }
-            s_player.playing = true;
+            s_audio_player_ctx.playing = true;
             log_memory("resume-in-place");
-            ESP_LOGI(TAG, "resumed in place (byte %lld, ~%ds)", s_player.resume_byte, s_player.resume_sec);
+            ESP_LOGI(TAG, "resumed in place (byte %lld, ~%ds)", s_audio_player_ctx.resume_byte, s_audio_player_ctx.resume_sec);
             return;
         }
         /* Rebuild every time. The auto-detect decoder must read the container
-         * header to pick the codec — if we seek straight to s_player.resume_byte it
+         * header to pick the codec — if we seek straight to s_audio_player_ctx.resume_byte it
          * reads mid-file data, detects garbage ("PCM"), and aborts the whole
          * pipeline. So the fresh reader opens at file position 0, the decoder
          * detects the codec from the header, and only then do we drop the
          * buffered header bytes and seek the reader forward to the saved
          * compressed-byte offset. */
-        if (!s_player.uri[0]) return;
-        if (s_player.pipeline) pipeline_teardown();
-        char resume_uri[sizeof(s_player.esp_uri)];
+        if (!s_audio_player_ctx.uri[0]) return;
+        if (s_audio_player_ctx.pipeline) pipeline_teardown();
+        char resume_uri[sizeof(s_audio_player_ctx.esp_uri)];
         build_resume_uri(resume_uri, sizeof(resume_uri));
-        to_esp_uri(resume_uri, s_player.esp_uri, sizeof(s_player.esp_uri));
+        to_esp_uri(resume_uri, s_audio_player_ctx.esp_uri, sizeof(s_audio_player_ctx.esp_uri));
         if (!pipeline_build()) return;
 
-        audio_pipeline_run(s_player.pipeline);
+        audio_pipeline_run(s_audio_player_ctx.pipeline);
 
         /* Transcoded HTTP streams resume by server-side time; local files seek
          * by byte offset after decoder initialization. */
         apply_local_byte_seek();
-        s_player.base_sec      = s_player.resume_sec;
-        s_player.last_time_sec = s_player.resume_sec;
-        s_player.released = false;
-        s_player.playing  = true;
+        s_audio_player_ctx.base_sec      = s_audio_player_ctx.resume_sec;
+        s_audio_player_ctx.last_time_sec = s_audio_player_ctx.resume_sec;
+        s_audio_player_ctx.released = false;
+        s_audio_player_ctx.playing  = true;
         log_memory("resume-rebuild");
-        ESP_LOGI(TAG, "resumed (byte %lld, ~%ds)", s_player.resume_byte, s_player.resume_sec);
+        ESP_LOGI(TAG, "resumed (byte %lld, ~%ds)", s_audio_player_ctx.resume_byte, s_audio_player_ctx.resume_sec);
     }
 }
 
+void audio_player_request_release_paused(void)
+{
+    __atomic_store_n(&s_audio_player_ctx.release_requested, true, __ATOMIC_RELEASE);
+}
+
 void audio_player_release(void) {
-    if (!s_player.pipeline) return;
+    if (!s_audio_player_ctx.pipeline) return;
     capture_position();
     pipeline_teardown();
-    s_player.released = true;
+    s_audio_player_ctx.released = true;
     log_memory("release");
-    ESP_LOGI(TAG, "released (pos %ds saved)", s_player.resume_sec);
+    ESP_LOGI(TAG, "released (pos %ds saved)", s_audio_player_ctx.resume_sec);
 }
 
 void audio_player_set_volume(int vol) {
     if (vol < 0)   vol = 0;
     if (vol > 200) vol = 200;
-    s_player.volume = vol;
-    if (s_player.output_headphone) {
-        s_player.headphone_volume = vol;
+    s_audio_player_ctx.volume = vol;
+    if (s_audio_player_ctx.output_headphone) {
+        s_audio_player_ctx.headphone_volume = vol;
         flash_set_i32("settings", "volume_hp", vol);
     } else {
-        s_player.speaker_volume = vol;
+        s_audio_player_ctx.speaker_volume = vol;
         flash_set_i32("settings", "volume_speaker", vol);
     }
     /* HT6872 speaker gain is substantially higher than the headphone path.
      * Keep the DAC input attenuated on speaker output to prevent the amp from
      * clipping; headphones retain the full user range. */
-    bool headphone = s_player.output_headphone;
+    bool headphone = s_audio_player_ctx.output_headphone;
     int hw_limit = headphone ? 100 : 40;
     int hw_vol = vol > hw_limit ? hw_limit : vol;
     int reg = 0x1F + hw_vol * (0xBF - 0x1F) / 100;
-    if (s_player.codec) es8156_write_reg(s_player.codec, 0x14, (uint8_t)reg);
+    if (s_audio_player_ctx.codec) es8156_write_reg(s_audio_player_ctx.codec, 0x14, (uint8_t)reg);
 
-    /* SW volume: softvol reads s_player.volume directly, handles >100% with soft-clip */
+    /* SW volume: softvol reads s_audio_player_ctx.volume directly, handles >100% with soft-clip */
 
     flash_set_i32("settings", "volume", vol);
     ESP_LOGI(TAG, "volume %d%% (%s hw %d%% reg 0x%02X, sw %d%%)",
              vol, headphone ? "headphone" : "speaker", hw_vol, reg, vol);
 }
 
-int audio_player_get_volume(void) { return s_player.volume; }
+int audio_player_get_volume(void) { return s_audio_player_ctx.volume; }
 
 static void on_key_volume_event(app_event_t event, const void *data) {
     (void)data;
-    if (event == APP_EVENT_KEY_VOL_UP)        audio_player_set_volume(s_player.volume + 10);
-    else if (event == APP_EVENT_KEY_VOL_DOWN) audio_player_set_volume(s_player.volume - 10);
+    if (event == APP_EVENT_KEY_VOL_UP)        audio_player_set_volume(s_audio_player_ctx.volume + 10);
+    else if (event == APP_EVENT_KEY_VOL_DOWN) audio_player_set_volume(s_audio_player_ctx.volume - 10);
 }
 
 void audio_player_codec_init(i2c_master_bus_handle_t i2c_bus) {
@@ -1125,48 +1130,48 @@ void audio_player_codec_init(i2c_master_bus_handle_t i2c_bus) {
         .i2c_bus = i2c_bus,
         .i2c_address = NOMADCAST_ES8156_ADDR,
     };
-    if (es8156_initialize(&cfg, &s_player.codec) != ESP_OK ||
-        es8156_configure(s_player.codec) != ESP_OK) {
+    if (es8156_initialize(&cfg, &s_audio_player_ctx.codec) != ESP_OK ||
+        es8156_configure(s_audio_player_ctx.codec) != ESP_OK) {
         ESP_LOGW(TAG, "ES8156 init failed — volume control disabled");
-        if (s_player.codec) {
-            es8156_deinitialize(s_player.codec);
+        if (s_audio_player_ctx.codec) {
+            es8156_deinitialize(s_audio_player_ctx.codec);
         }
-        s_player.codec = NULL;
+        s_audio_player_ctx.codec = NULL;
     }
     /* Auto-route speaker/headphone based on jack detect. */
     audio_player_headphone_detect_init();
     int legacy_volume = flash_get_i32("settings", "volume", 50);
-    s_player.speaker_volume = flash_get_i32("settings", "volume_speaker", legacy_volume);
-    s_player.headphone_volume = flash_get_i32("settings", "volume_hp", legacy_volume);
-    s_player.volume = s_player.speaker_volume;
-    audio_player_set_volume(s_player.volume);
+    s_audio_player_ctx.speaker_volume = flash_get_i32("settings", "volume_speaker", legacy_volume);
+    s_audio_player_ctx.headphone_volume = flash_get_i32("settings", "volume_hp", legacy_volume);
+    s_audio_player_ctx.volume = s_audio_player_ctx.speaker_volume;
+    audio_player_set_volume(s_audio_player_ctx.volume);
     app_event_register(on_key_volume_event);
-    ESP_LOGI(TAG, "codec init (volume %d%%, es8156=%p)", s_player.volume, (void *)s_player.codec);
+    ESP_LOGI(TAG, "codec init (volume %d%%, es8156=%p)", s_audio_player_ctx.volume, (void *)s_audio_player_ctx.codec);
 }
 
-bool audio_player_is_playing(void) { return s_player.playing; }
+bool audio_player_is_playing(void) { return s_audio_player_ctx.playing; }
 
 int audio_player_get_position_sec(void) {
-    if (s_player.pipeline && s_player.playing && s_player.i2s) {
+    if (s_audio_player_ctx.pipeline && s_audio_player_ctx.playing && s_audio_player_ctx.i2s) {
         audio_element_info_t info = {0};
-        if (audio_element_getinfo(s_player.i2s, &info) == ESP_OK && info.sample_rates) {
-            s_player.last_time_sec = s_player.base_sec +
+        if (audio_element_getinfo(s_audio_player_ctx.i2s, &info) == ESP_OK && info.sample_rates) {
+            s_audio_player_ctx.last_time_sec = s_audio_player_ctx.base_sec +
                 (int)(info.byte_pos / (info.sample_rates *
                                        info.channels * (info.bits / 8)));
         }
         /* Detect finish: if i2s element stopped, mark playing = false */
-        audio_element_state_t st = audio_element_get_state(s_player.i2s);
+        audio_element_state_t st = audio_element_get_state(s_audio_player_ctx.i2s);
         if (st == AEL_STATE_FINISHED || st == AEL_STATE_STOPPED ||
             st == AEL_STATE_ERROR) {
-            s_player.playing = false;
+            s_audio_player_ctx.playing = false;
         }
     }
-    return s_player.last_time_sec;
+    return s_audio_player_ctx.last_time_sec;
 }
 
-int audio_player_get_duration_sec(void) { return s_player.duration_sec; }
+int audio_player_get_duration_sec(void) { return s_audio_player_ctx.duration_sec; }
 
-bool audio_player_is_active(void) { return s_player.pipeline != NULL; }
+bool audio_player_is_active(void) { return s_audio_player_ctx.pipeline != NULL; }
 
 bool audio_player_memory_pressure(void)
 {
@@ -1179,6 +1184,6 @@ bool audio_player_memory_pressure(void)
 
 bool audio_player_is_local_source(void)
 {
-    const char *uri = s_player.esp_uri[0] ? s_player.esp_uri : s_player.uri;
+    const char *uri = s_audio_player_ctx.esp_uri[0] ? s_audio_player_ctx.esp_uri : s_audio_player_ctx.uri;
     return uri[0] != '\0' && strncmp(uri, "http", 4) != 0;
 }

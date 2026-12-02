@@ -42,6 +42,8 @@ typedef struct {
     download_status_t status;
     int     progress;
     int     duration_sec;
+    bool    library_pending;    /* worker publishes completion; UI acknowledges indexing */
+    bool    persist_dirty;      /* latest state still needs a durable checkpoint */
     bool    finalizing;          /* transient (never persisted): HTTP bytes are done,
                                     the worker is now remuxing MP4→ADTS to disk */
     time_t  created_at;          /* epoch — for 3-day filtering */
@@ -166,6 +168,9 @@ typedef struct PodcastModel {
 
     DownloadTask *download_tasks;
     int           download_task_count;
+    int           download_task_capacity;
+    int           next_download_id;
+    SemaphoreHandle_t task_store_mutex; /* serializes disk commits, never nested in download_mutex */
     SemaphoreHandle_t download_mutex; /* protects task array vs worker */
 
     int     font_size;         /* 0=Small, 1=Medium, 2=Large */

@@ -306,4 +306,10 @@ const char *const strings_zh_cn[STR_COUNT] = {
 
     /* Settings — General (country/region) */
     "所在国家",
+
+    /* System — battery protection */
+    "电量低",
+    "电池电量低于 15%，请及时充电。",
+    "电池电量低于 5%，即将关机。\n正在保存播放进度，请充电后开机。",
+    "电池电量低，请充电后开机…",
 };

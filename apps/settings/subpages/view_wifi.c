@@ -38,35 +38,26 @@ static void on_scan_clicked(lv_event_t* e) {
     page_navigator_navigate_to(&g_settings_app.view->page_nav, &g_settings_app, SETTINGS_PAGE_WIFI, NULL);
 }
 
-/* ── 异步扫描 (timer 回调) ──────────────────────────────────────────────────
- * 初始扫描 (打开 WiFi) 走 scan + auto-connect;手动 Scan 只扫描不自动连接。 */
-
-static void async_scan_timer_cb(lv_timer_t *t)
-{
-    lv_obj_t *screen = (lv_obj_t *)lv_timer_get_user_data(t);
-    /* Guard: screen was deleted (user navigated away) */
-    if (!screen || !lv_obj_is_valid(screen)) return;
-
-    if (g_settings_app.model->wifi_scan_autoconnect)
-        settings_model_do_scan_and_connect(&g_settings_app);
-    else
-        settings_model_start_wifi_scan(&g_settings_app);   /* list-only */
-
-    /* Refresh page — screen is still valid */
-    page_navigator_navigate_to(&g_settings_app.view->page_nav,
-                               &g_settings_app, SETTINGS_PAGE_WIFI, NULL);
+/* Track the active WiFi screen so completion never navigates a different page. */
+static lv_obj_t *s_wifi_screen;
+static void wifi_screen_deleted(lv_event_t *event) {
+    if (lv_event_get_target(event) == s_wifi_screen) s_wifi_screen = NULL;
+}
+void settings_view_wifi_refresh(void) {
+    if (s_wifi_screen && s_wifi_screen == lv_screen_active())
+        page_navigator_navigate_to(&g_settings_app.view->page_nav, &g_settings_app, SETTINGS_PAGE_WIFI, NULL);
 }
 
 /* ── 网络点击 ──────────────────────────────────────────────────────────────── */
 
 static void on_network_clicked(lv_event_t* e) {
+    if (g_settings_app.model->wifi_connecting || g_settings_app.model->wifi_scanning) return;
     const WifiNetwork* net = (const WifiNetwork*)lv_event_get_user_data(e);
     const char* ssid = net->ssid;
 
     /* Try auto-connect with saved password first */
     if (settings_model_auto_connect(&g_settings_app, ssid)) {
         /* Success — refresh wifi page to show connected state */
-        lv_toast_show(tr(STR_WIFI_CONNECTED), 2000);
         page_navigator_navigate_to(&g_settings_app.view->page_nav,
                                    &g_settings_app, SETTINGS_PAGE_WIFI, NULL);
         return;
@@ -83,6 +74,8 @@ static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
     (void)user_data;
 
     Page page = lv_page_create(tr(STR_WIFI), true, page_navigator_navigate_back, &app->view->page_nav);
+    s_wifi_screen = page.screen;
+    lv_obj_add_event_cb(page.screen, wifi_screen_deleted, LV_EVENT_DELETE, NULL);
     lv_obj_t* cont = page.container;
     lv_obj_set_flex_flow(cont, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_all(cont, 12, 0);
@@ -165,19 +158,14 @@ static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
     lv_obj_add_event_cb(btn_scan, on_scan_clicked, LV_EVENT_CLICKED, NULL);
 
     /* ── 扫描中: 清空列表, 显示 Scanning... 并启动实际扫描 ── */
-    if (app->model->wifi_scanning) {
+    if (app->model->wifi_scanning || app->model->wifi_connecting) {
         lv_obj_add_state(btn_scan, LV_STATE_DISABLED);   /* 防止扫描中重复点击 */
 
         lv_obj_t* lb_scanning = lv_label_create(cont);
-        lv_label_set_text(lb_scanning, tr(STR_SCANNING));
+        lv_label_set_text(lb_scanning, app->model->wifi_connecting ? "Connecting..." : tr(STR_SCANNING));
         lv_obj_set_style_text_font(lb_scanning, g_cjk_font, 0);
         lv_obj_set_style_text_color(lb_scanning, lv_color_hex(0x666666), 0);
         lv_obj_set_style_pad_top(lb_scanning, 8, 0);
-
-        /* One-shot timer: run the (blocking) scan, then refresh.
-         * Auto-cancels if the screen is deleted (user navigates away). */
-        lv_timer_t* t = lv_timer_create(async_scan_timer_cb, 200, page.screen);
-        lv_timer_set_repeat_count(t, 1);
 
         return page.screen;   /* 扫描中不渲染旧列表 */
     }

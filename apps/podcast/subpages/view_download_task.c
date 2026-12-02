@@ -279,9 +279,12 @@ static void on_delete_confirm(lv_event_t* e) {
         lv_bottom_sheet_close(ctx->confirm_sheet);
         ctx->confirm_sheet = NULL;
     }
+    if (!ctx) return;
     int total = ctx->task_count;
+    if (total <= 0) return;
     int* keep_file_ids = (int*)malloc(sizeof(int) * total);  /* 删记录、留文件 */
     int* purge_ids     = (int*)malloc(sizeof(int) * total);  /* 取消、删半成品 */
+    if (!keep_file_ids || !purge_ids) { free(keep_file_ids); free(purge_ids); return; }
     int nk = 0, np = 0;
     for (int i = 0; i < total; i++) {
         if (!ctx->task_checked[i]) continue;
@@ -750,14 +753,17 @@ static lv_obj_t* build_download_task_page(struct PodcastApp* app, void* user_dat
 
     /* 上下文 */
     DownloadTaskPageCtx* ctx = malloc(sizeof(DownloadTaskPageCtx));
+    if (!ctx) { lv_obj_delete(page.screen); return NULL; }
     memset(ctx, 0, sizeof(DownloadTaskPageCtx));
     ctx->app = app;
     int count = app->model->download_task_count;
     if (count > 0) {
-        ctx->task_checked = malloc(sizeof(bool) * count);
-        memset(ctx->task_checked, 0, sizeof(bool) * count);
-        ctx->task_cbs = malloc(sizeof(lv_obj_t*) * count);
-        memset(ctx->task_cbs, 0, sizeof(lv_obj_t*) * count);
+        ctx->task_checked = calloc(count, sizeof(bool));
+        ctx->task_cbs = calloc(count, sizeof(lv_obj_t *));
+        if (!ctx->task_checked || !ctx->task_cbs) {
+            free(ctx->task_checked); free(ctx->task_cbs); free(ctx);
+            lv_obj_delete(page.screen); return NULL;
+        }
     }
 
     /* ctx's lifetime is tied to the screen: on_dl_page_delete frees ctx and the

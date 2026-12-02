@@ -4,4 +4,5 @@ idf_component_register(
     INCLUDE_DIRS "."
                 "../../vendor/esp-adf/components/audio_board/include"
     REQUIRES audio_pipeline audio_stream esp-adf-libs mbedtls es8156 events flash_store driver
+    PRIV_REQUIRES esp_timer
 )

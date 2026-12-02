@@ -19,6 +19,7 @@ void player_view_init(struct PlayerApp* app) {
 
     page_navigator_page_t* page_builders = (page_navigator_page_t*)malloc(
         sizeof(page_navigator_page_t) * PLAYER_PAGE_ID_MAX);
+    if (!page_builders) { free(app->view); app->view = NULL; return; }
     memset(page_builders, 0, sizeof(page_navigator_page_t) * PLAYER_PAGE_ID_MAX);
     page_navigator_init(&app->view->page_nav, page_builders, PLAYER_PAGE_ID_MAX, app);
 
@@ -30,8 +31,8 @@ void player_view_init(struct PlayerApp* app) {
 
 void player_view_deinit(struct PlayerApp* app) {
     if (app->view) {
-        page_navigator_deinit(&app->view->page_nav);
         free(app->view->page_nav.registry);
+        page_navigator_deinit(&app->view->page_nav);
         free(app->view);
         app->view = NULL;
     }

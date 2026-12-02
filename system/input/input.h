@@ -49,10 +49,13 @@ typedef void (*input_callback_t)(input_event_t event, void *user_data);
  * Uses espressif/button component for debounce + short/long detection.
  * Power-off long-press threshold: 2500 ms.
  *
- * @param cb         Callback invoked on key events (from button task context).
+ * @param cb         Callback invoked by input_process() on the LVGL owner task.
  * @param user_data  Opaque pointer passed to callback.
  */
 void input_init(input_callback_t cb, void *user_data);
+
+/** Drain queued key events on the LVGL owner task. Call from the main loop. */
+void input_process(void);
 
 /**
  * @brief Subscribe an additional callback to all key events.

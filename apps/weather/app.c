@@ -19,13 +19,16 @@ static const char *TAG = "weather_app";
 
 /* ---- Wrappers for app_manager ---- */
 
-static void weather_app_start(lv_obj_t *root, lv_group_t *group)
+static bool weather_app_start(lv_obj_t *root, lv_group_t *group)
 {
     (void)root; (void)group;
 
     weather_model_init(&g_weather_app);
+    if (!g_weather_app.model) return false;
     weather_controller_init(&g_weather_app);
+    if (!g_weather_app.controller) return false;
     weather_view_init(&g_weather_app);
+    if (!g_weather_app.view) return false;
 
     g_weather_app.controller->model = g_weather_app.model;
     g_weather_app.controller->view  = g_weather_app.view;
@@ -37,14 +40,17 @@ static void weather_app_start(lv_obj_t *root, lv_group_t *group)
     weather_controller_auto_refresh(&g_weather_app);
 
     ESP_LOGI(TAG, "ready");
+    return true;
 }
 
-static void weather_app_stop(void)
+static bool weather_app_stop(void)
 {
-    weather_controller_deinit(&g_weather_app);
+    g_weather_app.stopping = true;
+    if (!weather_controller_deinit(&g_weather_app)) return false;
     weather_view_deinit(&g_weather_app);
     weather_model_deinit(&g_weather_app);
     memset(&g_weather_app, 0, sizeof(WeatherApp));
+    return true;
 }
 
 static bool weather_app_back(void)

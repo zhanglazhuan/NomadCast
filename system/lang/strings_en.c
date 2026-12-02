@@ -306,4 +306,10 @@ const char *const strings_en[STR_COUNT] = {
 
     /* Settings — General (country/region) */
     "Country/Region",
+
+    /* System — battery protection */
+    "Low battery",
+    "Battery below 15%. Please charge soon.",
+    "Battery below 5%. Shutting down.\nSaving playback progress. Please charge before turning on.",
+    "Battery too low. Please charge before turning on...",
 };

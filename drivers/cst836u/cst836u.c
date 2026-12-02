@@ -251,10 +251,10 @@ cst836u_mode_t cst836u_get_mode(cst836u_handle_t h) {
 esp_err_t cst836u_reset(cst836u_handle_t h) {
     if (h == NULL) return ESP_ERR_INVALID_ARG;
     if (gpio_ok(h->rst_gpio)) {
-        gpio_set_level(h->rst_gpio, 0);
+        esp_err_t err = gpio_set_level(h->rst_gpio, 0);
+        if (err != ESP_OK) return err;
         vTaskDelay(pdMS_TO_TICKS(RST_HOLD_MS));
-        gpio_set_level(h->rst_gpio, 1);
-        return ESP_OK;
+        return gpio_set_level(h->rst_gpio, 1);
     }
     if (h->reset_fn != NULL) return h->reset_fn();
     return ESP_ERR_NOT_SUPPORTED;

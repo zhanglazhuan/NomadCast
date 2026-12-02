@@ -11,6 +11,7 @@ typedef struct AlarmApp {
     struct AlarmModel* model;
     struct AlarmView* view;
     struct AlarmController* controller;
+    bool stopping;
 } AlarmApp;
 
 extern AlarmApp g_alarm_app;

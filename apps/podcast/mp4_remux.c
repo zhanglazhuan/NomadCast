@@ -15,6 +15,9 @@
 #include <string.h>
 #include <stdint.h>
 #include <inttypes.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <errno.h>
 
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
@@ -238,7 +241,42 @@ static void adts_header(unsigned char h[7], int profile, int sfi, int cc,
     h[6] = 0xFC;
 }
 
-bool mp4_copy_file(const char *src, const char *dst) {
+/* A checkpoint is synced BEFORE truncating the destination. This avoids relying
+ * on rename/unlink directory durability on the removable FAT volume. Legacy
+ * files without a checkpoint are validated by the caller's format probes. */
+static bool audio_checkpoint(const char *path, long size)
+{
+    char marker[768];
+    if (snprintf(marker, sizeof(marker), "%s.commit", path) >= (int)sizeof(marker)) return false;
+    FILE *f = fopen(marker, "wb");
+    if (!f) return false;
+    bool ok = fprintf(f, "NC-AUDIO-1 %ld\n", size) > 0;
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
+int audio_file_commit_status(const char *path)
+{
+    char marker[768];
+    if (snprintf(marker, sizeof(marker), "%s.commit", path) >= (int)sizeof(marker)) return -1;
+    FILE *f = fopen(marker, "rb");
+    if (!f) return errno == ENOENT ? 0 : -1;
+    long expected = 0;
+    int parsed = fscanf(f, "NC-AUDIO-1 %ld", &expected);
+    fclose(f);
+    struct stat st;
+    return parsed == 1 && expected > 0 && stat(path, &st) == 0 && st.st_size == expected ? 1 : -1;
+}
+
+static bool audio_commit(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && st.st_size > 0 && audio_checkpoint(path, (long)st.st_size);
+}
+
+bool mp4_copy_file(const char *src, const char *dst, audio_continue_fn keep_running, void *ctx) {
+    if (!audio_checkpoint(dst, 0)) return false;
     FILE *in = fopen(src, "rb");
     if (!in) return false;
     FILE *out = fopen(dst, "wb");
@@ -247,16 +285,18 @@ bool mp4_copy_file(const char *src, const char *dst) {
     size_t n;
     bool ok = true;
     while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (keep_running && !keep_running(ctx)) { ok = false; break; }
         if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
     }
     if (ferror(in)) ok = false;
     fclose(in);
-    if (fflush(out) != 0) ok = false;
-    fclose(out);
-    return ok;
+    if (fflush(out) != 0 || fsync(fileno(out)) != 0) ok = false;
+    if (fclose(out) != 0) ok = false;
+    return ok && audio_commit(dst);
 }
 
-bool mp4_remux_to_adts(const char *src, const char *dst, int *out_duration_sec) {
+bool mp4_remux_to_adts(const char *src, const char *dst, int *out_duration_sec,
+                       audio_continue_fn keep_running, void *ctx) {
     if (out_duration_sec) *out_duration_sec = 0;
     FILE *f = fopen(src, "rb");
     if (!f) { ESP_LOGE(TAG, "open src failed: %s", src); return false; }
@@ -447,6 +487,7 @@ bool mp4_remux_to_adts(const char *src, const char *dst, int *out_duration_sec) 
     unsigned char *samp = (unsigned char *)malloc(MAX_SAMPLE_BYTES);
     if (!samp) { free(chunks); free(sizes); fclose(f); return false; }
 
+    if (!audio_checkpoint(dst, 0)) { free(samp); free(chunks); free(sizes); fclose(f); return false; }
     FILE *out = fopen(dst, "wb");
     if (!out) { free(samp); free(chunks); free(sizes); fclose(f); return false; }
 
@@ -471,6 +512,7 @@ bool mp4_remux_to_adts(const char *src, const char *dst, int *out_duration_sec) 
         long data_off = (long)chunks[ci];
         if (fseek(f, data_off, SEEK_SET) != 0) { ok = false; break; }
         for (uint32_t k = 0; k < spc; k++) {
+            if (keep_running && !keep_running(ctx)) { ok = false; break; }
             if (si >= sample_count) { ok = false; break; }
             uint32_t sz = (sample_size != 0) ? sample_size : sizes[si];
             if (sz == 0 || sz > MAX_SAMPLE_BYTES || sz + 7 > 8191) { ok = false; break; }
@@ -501,8 +543,8 @@ bool mp4_remux_to_adts(const char *src, const char *dst, int *out_duration_sec) 
 
     free(samp); free(chunks); free(sizes);
     fclose(f);
-    if (fflush(out) != 0) ok = false;
-    fclose(out);
+    if (fflush(out) != 0 || fsync(fileno(out)) != 0) ok = false;
+    if (fclose(out) != 0) ok = false;
 
     if (!ok) {
         free(idx);
@@ -543,7 +585,7 @@ bool mp4_remux_to_adts(const char *src, const char *dst, int *out_duration_sec) 
         *out_duration_sec = (int)duration_sec;
     ESP_LOGI(TAG, "remux ok: %" PRIu32 " samples, %d Hz, %d ch → %s",
              sample_count, rate, cc, dst);
-    return true;
+    return audio_commit(dst);
 }
 
 bool aac_file_probe(const char *path, int *out_duration_sec) {
@@ -551,7 +593,8 @@ bool aac_file_probe(const char *path, int *out_duration_sec) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
 
-    unsigned char buf[8192];        /* > max ADTS frame (8191 bytes) */
+    unsigned char *buf = malloc(8192); /* > max ADTS frame; keep off owner stack */
+    if (!buf) { fclose(f); return false; }
     size_t start = 0, avail = 0;    /* [start, start+avail) = unprocessed window */
     uint32_t frames = 0;
     int sfi = -1;
@@ -561,7 +604,7 @@ bool aac_file_probe(const char *path, int *out_duration_sec) {
         /* Keep at least one full header (7 bytes) in the window. */
         while (avail < 7) {
             if (start > 0) { memmove(buf, buf + start, avail); start = 0; }
-            size_t r = fread(buf + avail, 1, sizeof(buf) - avail, f);
+            size_t r = fread(buf + avail, 1, 8192 - avail, f);
             if (r == 0) goto done;          /* EOF: whatever remains is tail */
             avail += r;
         }
@@ -575,7 +618,7 @@ bool aac_file_probe(const char *path, int *out_duration_sec) {
         /* Pull the whole frame into the window (may span the boundary). */
         while (avail < fl) {
             if (start > 0) { memmove(buf, buf + start, avail); start = 0; }
-            size_t r = fread(buf + avail, 1, sizeof(buf) - avail, f);
+            size_t r = fread(buf + avail, 1, 8192 - avail, f);
             if (r == 0) break;
             avail += r;
         }
@@ -587,6 +630,7 @@ bool aac_file_probe(const char *path, int *out_duration_sec) {
 
 done:
     fclose(f);
+    free(buf);
     if (!ok || frames == 0 || sfi < 0 || sfi > 12) return false;
     if (avail != 0) return false;                /* trailing partial frame */
     if (out_duration_sec)

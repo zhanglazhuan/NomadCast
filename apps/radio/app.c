@@ -9,6 +9,7 @@
 #include "view.h"
 #include "controller.h"
 #include "model.h"
+#include "audio_player.h"
 
 RadioApp g_radio_app;
 
@@ -19,13 +20,16 @@ static const char *TAG = "radio_app";
 
 /* ---- Wrappers for app_manager ---- */
 
-static void radio_app_start(lv_obj_t *root, lv_group_t *group)
+static bool radio_app_start(lv_obj_t *root, lv_group_t *group)
 {
     (void)root; (void)group;
 
     radio_model_init(&g_radio_app);
+    if (!g_radio_app.model) return false;
     radio_controller_init(&g_radio_app);
+    if (!g_radio_app.controller) return false;
     radio_view_init(&g_radio_app);
+    if (!g_radio_app.view) return false;
 
     g_radio_app.controller->model = g_radio_app.model;
     g_radio_app.controller->view  = g_radio_app.view;
@@ -35,14 +39,18 @@ static void radio_app_start(lv_obj_t *root, lv_group_t *group)
     radio_controller_load_regions(&g_radio_app);
 
     ESP_LOGI(TAG, "ready");
+    return true;
 }
 
-static void radio_app_stop(void)
+static bool radio_app_stop(void)
 {
-    radio_controller_deinit(&g_radio_app);
+    if (!g_radio_app.stopping) audio_player_stop();
+    g_radio_app.stopping = true;
+    if (!radio_controller_deinit(&g_radio_app)) return false;
     radio_view_deinit(&g_radio_app);
     radio_model_deinit(&g_radio_app);
     memset(&g_radio_app, 0, sizeof(RadioApp));
+    return true;
 }
 
 static bool radio_app_back(void)

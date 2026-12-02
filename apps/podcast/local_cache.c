@@ -472,14 +472,11 @@ static bool mp4_probe(const char *path, int *duration_sec) {
 static bool aac_head_is_adts(const char *path);   /* defined below */
 
 bool cache_local_file_complete(const char *path) {
-    if (mp4_probe(path, NULL)) return true;
-    /* ADTS: existence + a valid frame head + non-zero size is enough. The .aac
-     * is only written after the download's remux completes (tmp+rename), so a
-     * present ADTS file is complete — no full-frame count, which froze the
-     * network channel page rendering the green check for a downloaded episode. */
-    struct stat st;
-    if (stat(path, &st) == 0 && st.st_size > 0 && aac_head_is_adts(path)) return true;
-    return false;
+    int committed = audio_file_commit_status(path);
+    if (committed != 0) return committed > 0;
+    /* Legacy files have no expected length: validate their container/frames.
+     * Newly-written files always carry a synced writing/committed checkpoint. */
+    return mp4_probe(path, NULL) || aac_file_probe(path, NULL);
 }
 
 int cache_local_file_duration(const char *path) {
@@ -596,8 +593,8 @@ static void recover_orphaned_downloads(struct PodcastApp *app) {
                 snprintf(fpath, sizeof(fpath), "%s/%s", chdir, fde->d_name);
                 int d = 0;
                 if (!mp4_probe(fpath, &d)) continue;   /* partial/incomplete — skip */
-                if (!mp4_remux_to_adts(fpath, aac_path, &d))
-                    mp4_copy_file(fpath, aac_path);
+                if (!mp4_remux_to_adts(fpath, aac_path, &d, NULL, NULL) &&
+                    !mp4_copy_file(fpath, aac_path, NULL, NULL)) continue;
                 remove(fpath);          /* drop the source m4a once migrated */
             } else {
                 /* An existing .aac that fails the ADTS probe but IS a complete
@@ -613,7 +610,7 @@ static void recover_orphaned_downloads(struct PodcastApp *app) {
                     snprintf(tmp, sizeof(tmp), "%s.tmp", aac_path);
                     printf("[DBG] recover: re-remux MP4-in-.aac %s\n", aac_path);
                     fflush(stdout);
-                    if (mp4_remux_to_adts(aac_path, tmp, &d)) {
+                    if (mp4_remux_to_adts(aac_path, tmp, &d, NULL, NULL)) {
                         remove(aac_path);
                         if (rename(tmp, aac_path) != 0) remove(tmp);
                     } else {
@@ -624,7 +621,7 @@ static void recover_orphaned_downloads(struct PodcastApp *app) {
 
             /* Index only complete ADTS files — skip empty/truncated ones. */
             int dur = 0;
-            if (!aac_file_probe(aac_path, &dur)) continue;
+            if (audio_file_commit_status(aac_path) < 0 || !aac_file_probe(aac_path, &dur)) continue;
 
             /* local_model_add dedups by (channel, title), so an episode already
              * indexed (normal download or a previous recovery) is skipped. */
@@ -708,7 +705,8 @@ static void prune_incomplete_local(struct PodcastApp *app) {
          * minutes.  Duration is already persisted at download/remux time, so it
          * needs no refreshing here. */
         struct stat st;
-        bool complete = (stat(path, &st) == 0 && st.st_size > 0);
+        bool complete = (stat(path, &st) == 0 && st.st_size > 0 &&
+                         audio_file_commit_status(path) >= 0);
         if (complete) {
             if (write != i) m->local_episodes[write] = m->local_episodes[i];
             write++;

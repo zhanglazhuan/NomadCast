@@ -28,8 +28,7 @@ typedef struct {
     char   region[RADIO_REGION_KEY_MAX];
 } radio_cmd_t;
 
-/* Defined in apps/settings/hal_esp.c — shared across apps (podcast proves link). */
-bool hal_wifi_is_connected(void);
+#include "wifi_hal.h"
 
 static void on_radio_input(input_event_t event, void *user_data);
 
@@ -87,7 +86,7 @@ static void radio_worker(void *arg) {
     RadioModel *m = app->model;
 
     radio_cmd_t cmd;
-    while (c->running) {
+    while (__atomic_load_n(&c->running, __ATOMIC_ACQUIRE)) {
         if (!xQueueReceive((QueueHandle_t)c->queue, &cmd, pdMS_TO_TICKS(250))) continue;
         if (cmd.cmd == RCMD_STOP) break;
 
@@ -103,14 +102,15 @@ static void radio_worker(void *arg) {
         app_event_fire(APP_EVENT_RADIO_UPDATED, NULL);
     }
 
-    c->task = NULL;
+    __atomic_store_n(&c->task, NULL, __ATOMIC_RELEASE);
     vTaskDelete(NULL);
 }
 
 static void radio_post(RadioApp *app, const radio_cmd_t *cmd) {
     RadioController *c = app->controller;
     if (!c || !c->queue || !c->running) return;
-    xQueueSend((QueueHandle_t)c->queue, cmd, 0);
+    if (xQueueSend((QueueHandle_t)c->queue, cmd, 0) != pdTRUE)
+        ESP_LOGW(TAG, "command queue full; request rejected");
 }
 
 /* ── Lifecycle ─────────────────────────────────────────────────────────────── */
@@ -125,55 +125,43 @@ void radio_controller_init(RadioApp *app) {
     c->model = NULL;
     c->view  = NULL;
     c->queue = xQueueCreate(4, sizeof(radio_cmd_t));
+    if (!c->queue) { free(c); app->controller = NULL; return; }
 
     c->running = true;
     if (xTaskCreatePinnedToCore(radio_worker, "radio", 8192, app, 5,
                                 (TaskHandle_t *)&c->task, 1) != pdPASS) {
         ESP_LOGE(TAG, "worker task create failed");
-        c->running = false;
+        vQueueDelete((QueueHandle_t)c->queue);
+        free(c); app->controller = NULL;
+        return;
     }
 
     input_subscribe(on_radio_input, app);
     ESP_LOGI(TAG, "init done");
 }
 
-void radio_controller_deinit(RadioApp *app) {
+bool radio_controller_deinit(struct RadioApp *app) {
     RadioController *c = app->controller;
-    if (!c) return;
-
-    /* Stop any live stream before tearing down the app. */
-    if (audio_player_is_active()) audio_player_stop();
-
+    if (!c) return true;
     input_unsubscribe(on_radio_input);
-
-    c->running = false;
-    if (c->queue) {
-        radio_cmd_t stop = { .cmd = RCMD_STOP };
-        xQueueSend((QueueHandle_t)c->queue, &stop, 0);
-    }
-    /* Wait for the worker to observe running=false and exit. */
-    for (int i = 0; i < 3000 && c->task; i++) vTaskDelay(pdMS_TO_TICKS(10));
-
-    if (c->queue) {
-        vQueueDelete((QueueHandle_t)c->queue);
-        c->queue = NULL;
-    }
+    __atomic_store_n(&c->running, false, __ATOMIC_RELEASE);
+    radio_cmd_t stop = { .cmd = RCMD_STOP };
+    xQueueSend((QueueHandle_t)c->queue, &stop, 0);
+    if (__atomic_load_n(&c->task, __ATOMIC_ACQUIRE)) return false;
+    vQueueDelete((QueueHandle_t)c->queue);
     free(c);
     app->controller = NULL;
-    ESP_LOGI(TAG, "deinit done");
+    return true;
 }
 
 /* ── Physical key handling (posted from the button task) ──────────────────── */
 
-static void async_next(void *ud)   { radio_controller_next((RadioApp *)ud); }
-static void async_prev(void *ud)   { radio_controller_prev((RadioApp *)ud); }
-static void async_toggle(void *ud) { radio_controller_toggle((RadioApp *)ud); }
-
 static void on_radio_input(input_event_t event, void *user_data) {
+    if (((RadioApp *)user_data)->stopping) return;
     switch (event) {
-    case INPUT_EVENT_NEXT_TRACK: lv_async_call(async_next, user_data);   break;
-    case INPUT_EVENT_PREV_TRACK: lv_async_call(async_prev, user_data);   break;
-    case INPUT_EVENT_PLAY_PAUSE: lv_async_call(async_toggle, user_data); break;
+    case INPUT_EVENT_NEXT_TRACK: radio_controller_next(user_data);   break;
+    case INPUT_EVENT_PREV_TRACK: radio_controller_prev(user_data);   break;
+    case INPUT_EVENT_PLAY_PAUSE: radio_controller_toggle(user_data); break;
     default: break;
     }
 }

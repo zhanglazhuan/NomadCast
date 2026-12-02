@@ -54,8 +54,48 @@ static bool derive_xiaoyuzhou_cdn_url(const char *url, char *out, size_t out_sz)
     return n > 0 && (size_t)n < out_sz;
 }
 
-void http_client_init(void) { /* no-op */ }
-void http_client_deinit(void) { /* no-op */ }
+#define HTTP_MAX_BODY (1024 * 1024)
+static _Atomic bool s_cancelled;
+void http_client_init(void) { s_cancelled = false; }
+void http_client_deinit(void) { s_cancelled = true; }
+void http_client_cancel_pending(void) { s_cancelled = true; }
+
+static char *read_response(esp_http_client_handle_t client, int content_len, int *out_len)
+{
+    if (out_len) *out_len = 0;
+    if (content_len > HTTP_MAX_BODY || s_cancelled) return NULL;
+    int capacity = content_len > 0 ? content_len + 1 : 16384;
+    if (capacity < 2) capacity = 2;
+    char *body = heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM);
+    if (!body) return NULL;
+    int total = 0;
+    int64_t deadline = esp_timer_get_time() + 45000000;
+    bool complete = false;
+    while (!s_cancelled && esp_timer_get_time() < deadline) {
+        if (total == capacity - 1) {
+            if (esp_http_client_is_complete_data_received(client)) { complete = true; break; }
+            if (capacity >= HTTP_MAX_BODY + 1) break;
+            int next = capacity * 2;
+            if (next > HTTP_MAX_BODY + 1) next = HTTP_MAX_BODY + 1;
+            char *grown = heap_caps_realloc(body, next, MALLOC_CAP_SPIRAM);
+            if (!grown) break;
+            body = grown; capacity = next;
+        }
+        int n = esp_http_client_read(client, body + total, capacity - total - 1);
+        if (n < 0) break;
+        total += n;
+        if (esp_http_client_is_complete_data_received(client)) { complete = true; break; }
+        if (n == 0) break;
+    }
+    if (!complete || s_cancelled) {
+        free(body);
+        snprintf(g_http_last_error, sizeof(g_http_last_error), "Response incomplete, cancelled or exceeds %d bytes", HTTP_MAX_BODY);
+        return NULL;
+    }
+    body[total] = '\0';
+    if (out_len) *out_len = total;
+    return body;
+}
 
 char *http_get_sync(const char *url, int *out_status, int *out_len)
 {
@@ -109,38 +149,13 @@ char *http_get_sync_timeout(const char *url, int *out_status, int *out_len, int 
         }
     }
 
-    int buf_cap = (content_len > 0) ? content_len + 1 : 16384;
-    char *body = (char *)heap_caps_malloc(buf_cap, MALLOC_CAP_SPIRAM);
-    if (!body) {
-        snprintf(g_http_last_error, sizeof(g_http_last_error), tr(STR_OUT_OF_MEMORY), buf_cap);
-        ESP_LOGE(TAG, "malloc(%d) failed", buf_cap);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        if (out_len) *out_len = 0;
-        return NULL;
-    }
-
-    int total = 0;
-    while (1) {
-        int remain = buf_cap - total - 1;
-        if (remain < 1024) {
-            buf_cap *= 2;
-            char *nb = (char *)heap_caps_realloc(body, buf_cap, MALLOC_CAP_SPIRAM);
-            if (!nb) { ESP_LOGE(TAG, "realloc(%d) failed", buf_cap); free(body); body = NULL; break; }
-            body = nb;
-        }
-        int n = esp_http_client_read(client, body + total, buf_cap - total - 1);
-        if (n <= 0) break;
-        total += n;
-    }
-    if (body) body[total] = '\0';
+    char *body = read_response(client, content_len, out_len);
 
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
 
-    if (out_len) *out_len = total;
-    g_http_last_error[0] = '\0';  /* clear on success */
-    ESP_LOGI(TAG, "Downloaded %d bytes", total);
+    if (body) g_http_last_error[0] = '\0';
+    ESP_LOGI(TAG, "Response %s", body ? "complete" : "rejected");
     return body;
 }
 
@@ -180,34 +195,11 @@ char *http_post_json_sync(const char *url, const char *json_body,
     int status = esp_http_client_get_status_code(client);
     if (out_status) *out_status = status;
 
-    int buf_cap = (content_len > 0) ? content_len + 1 : 1024;
-    char *body = (char *)heap_caps_malloc(buf_cap, MALLOC_CAP_SPIRAM);
-    if (!body) {
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        if (out_len) *out_len = 0;
-        return NULL;
-    }
-
-    int total = 0;
-    while (1) {
-        int remain = buf_cap - total - 1;
-        if (remain < 256) {
-            buf_cap *= 2;
-            char *nb = (char *)heap_caps_realloc(body, buf_cap, MALLOC_CAP_SPIRAM);
-            if (!nb) { free(body); body = NULL; break; }
-            body = nb;
-        }
-        int n = esp_http_client_read(client, body + total, buf_cap - total - 1);
-        if (n <= 0) break;
-        total += n;
-    }
-    if (body) body[total] = '\0';
+    char *body = read_response(client, content_len, out_len);
 
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
 
-    if (out_len) *out_len = total;
     return body;
 }
 

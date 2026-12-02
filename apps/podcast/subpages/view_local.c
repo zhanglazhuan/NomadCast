@@ -37,7 +37,7 @@ typedef struct {
 /* Live Local page tracking for download-complete refresh.
  * The event bus has no unregister, so we register once and validate liveness. */
 static lv_obj_t*     s_local_screen   = NULL;  /* live Local screen, or NULL */
-static LocalPageCtx* s_local_ctx      = NULL;  /* set in content mode; NULL in hint mode */
+static LocalPageCtx* s_podcast_local_ctx      = NULL;  /* set in content mode; NULL in hint mode */
 static bool          s_evt_registered = false;
 
 static void on_search_bar_clicked(lv_event_t* e) {
@@ -298,8 +298,8 @@ static void on_download_complete_event(app_event_t event, const void *data) {
     if (!s_local_screen || !lv_obj_is_valid(s_local_screen)) return;  /* page gone */
     if (s_local_screen != lv_screen_active()) return;                 /* not viewing Local now */
 
-    if (s_local_ctx) {
-        refresh_list(s_local_ctx, s_local_ctx->active_cat, 0);
+    if (s_podcast_local_ctx) {
+        refresh_list(s_podcast_local_ctx, s_podcast_local_ctx->active_cat, 0);
     } else {
         /* Hint mode → content just became available; rebuild the page. */
         page_navigator_navigate_to(&g_podcast_app.view->page_nav,
@@ -312,15 +312,15 @@ static void on_local_page_delete(lv_event_t *e) {
     lv_obj_t *screen = lv_event_get_target(e);
     if (s_local_screen == screen) {
         s_local_screen = NULL;
-        if (s_local_ctx) {
+        if (s_podcast_local_ctx) {
             /* 页面销毁前把列表滚动位置 + 选中分类写回 model,返回时据此恢复。 */
             PodcastModel *m = g_podcast_app.model;
-            if (m && s_local_ctx->content && lv_obj_is_valid(s_local_ctx->content)) {
-                m->local_scroll_y  = lv_obj_get_scroll_y(s_local_ctx->content);
-                m->local_tab_index = (s_local_ctx->active_cat == CAT_ALL)
-                                     ? 0 : (s_local_ctx->active_cat + 1);
+            if (m && s_podcast_local_ctx->content && lv_obj_is_valid(s_podcast_local_ctx->content)) {
+                m->local_scroll_y  = lv_obj_get_scroll_y(s_podcast_local_ctx->content);
+                m->local_tab_index = (s_podcast_local_ctx->active_cat == CAT_ALL)
+                                     ? 0 : (s_podcast_local_ctx->active_cat + 1);
             }
-            free(s_local_ctx); s_local_ctx = NULL;
+            free(s_podcast_local_ctx); s_podcast_local_ctx = NULL;
         }
     }
 }
@@ -342,7 +342,7 @@ static lv_obj_t* build_local_page(struct PodcastApp* app, void* user_data) {
         app_event_register(on_download_complete_event);
         s_evt_registered = true;
     }
-    s_local_ctx = NULL;   /* set below only in content mode */
+    s_podcast_local_ctx = NULL;   /* set below only in content mode */
 
     /* controller 检查并写入 model, view 从 model 读取 */
     podcast_controller_check_local_content(app);
@@ -356,7 +356,7 @@ static lv_obj_t* build_local_page(struct PodcastApp* app, void* user_data) {
     } else {
         LocalPageCtx* ctx = malloc(sizeof(LocalPageCtx));
         memset(ctx, 0, sizeof(LocalPageCtx));
-        s_local_ctx = ctx;
+        s_podcast_local_ctx = ctx;
 
         /* Top bar: [search flex] --gap-- [dropdown 35%] = 95% wide */
         lv_obj_t *top_bar = lv_obj_create(page.container);

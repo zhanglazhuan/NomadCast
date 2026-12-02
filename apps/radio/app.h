@@ -11,6 +11,7 @@ typedef struct RadioApp {
     struct RadioModel* model;
     struct RadioView* view;
     struct RadioController* controller;
+    bool stopping;
 } RadioApp;
 
 extern RadioApp g_radio_app;

@@ -28,7 +28,12 @@
 extern "C" {
 #endif
 
+#ifndef TASK_STORE_DIR
 #define TASK_STORE_DIR  "/sdcard/.nomadcast/cache/download_tasks"
+#endif
+#ifndef TASK_STORE_MAX_TASKS
+#define TASK_STORE_MAX_TASKS 512
+#endif
 
 /** Scan the directory and populate model->download_tasks[] with every
  *  persisted task (no age filter).  Returns the loaded count. */
@@ -45,10 +50,13 @@ int  task_store_create(struct PodcastApp *app,
 
 /** Overwrite a single task file with current model state.
  *  Called after status changes (pending→downloading, downloading→complete). */
-void task_store_update(struct PodcastApp *app, int task_id);
+bool task_store_update(struct PodcastApp *app, int task_id);
 
 /** Delete a task — unlink file + compact the model array. */
-void task_store_delete(struct PodcastApp *app, int task_id);
+bool task_store_delete(struct PodcastApp *app, int task_id);
+
+/** Retry a bounded batch of failed state checkpoints (download worker only). */
+void task_store_retry_dirty(struct PodcastApp *app);
 
 #ifdef __cplusplus
 }

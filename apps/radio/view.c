@@ -23,6 +23,7 @@ extern const lv_font_t *g_cjk_font;
 /* ── Offline hint: "无网络" + "打开设置" (mirrors Podcast view_network) ── */
 
 static void radio_deferred_open_settings(lv_timer_t *timer) {
+    if (app_manager_is_app_running()) return;
     launcher_open_app("Settings");
     lv_timer_del(timer);
 }
@@ -70,7 +71,7 @@ static void on_radio_event(app_event_t event, const void *data)
     if (event != APP_EVENT_RADIO_UPDATED) return;
 
     RadioApp *app = &g_radio_app;
-    if (!app || !app->view || !app->model) return;
+    if (!app || app->stopping || !app->view || !app->model) return;
 
     int pg = app->model->current_page;
     if (pg == PAGE_NONE) pg = PAGE_BROWSE;
@@ -86,6 +87,7 @@ void radio_view_init(struct RadioApp* app) {
 
     page_navigator_page_t* page_builders = (page_navigator_page_t*)malloc(
         sizeof(page_navigator_page_t) * RADIO_PAGE_ID_MAX);
+    if (!page_builders) { free(app->view); app->view = NULL; return; }
     memset(page_builders, 0, sizeof(page_navigator_page_t) * RADIO_PAGE_ID_MAX);
     page_navigator_init(&app->view->page_nav, page_builders, RADIO_PAGE_ID_MAX, app);
 
@@ -102,8 +104,8 @@ void radio_view_init(struct RadioApp* app) {
 void radio_view_deinit(struct RadioApp* app) {
     if (app->view) {
         app_event_unregister(on_radio_event);
-        page_navigator_deinit(&app->view->page_nav);
         free(app->view->page_nav.registry);
+        page_navigator_deinit(&app->view->page_nav);
         free(app->view);
         app->view = NULL;
     }

@@ -17,7 +17,7 @@ typedef struct RadioController {
 } RadioController;
 
 void radio_controller_init(struct RadioApp* app);
-void radio_controller_deinit(struct RadioApp* app);
+bool radio_controller_deinit(struct RadioApp* app);
 
 /* Fetch regions for the current country. */
 void radio_controller_load_regions(struct RadioApp* app);

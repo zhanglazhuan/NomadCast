@@ -9,6 +9,7 @@
 #define APP_EVENT_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +31,9 @@ typedef enum {
     APP_EVENT_ARTWORK_READY,         /* data: NULL — podcast artwork cache finished updating */
     APP_EVENT_COUNTRY_CHANGED,       /* data: NULL — podcast region (country) changed */
     APP_EVENT_RADIO_UPDATED,         /* data: NULL — radio worker finished a fetch */
+    APP_EVENT_BATTERY_LOW,           /* data: app_event_battery_t* — below 15%, rearmed at 18% */
+    APP_EVENT_BATTERY_CRITICAL,      /* data: app_event_battery_t* — confirmed below 5%, latched */
+    APP_EVENT_COUNT
 } app_event_t;
 
 /* ── Event data structs ─────────────────────────────────────────────────── */
@@ -41,7 +45,7 @@ typedef struct {
     bool synced;
 } app_event_clock_tick_t;
 
-/** Payload for APP_EVENT_BATTERY_CHANGED */
+/** Payload for APP_EVENT_BATTERY_CHANGED / LOW / CRITICAL */
 typedef struct {
     int  percent;    /* 0..100 */
     bool charging;
@@ -53,9 +57,13 @@ typedef void (*app_event_cb_t)(app_event_t event, const void *data);
 
 /* ── API ────────────────────────────────────────────────────────────────── */
 
-void app_event_register(app_event_cb_t cb);
+/** Initialize once on startup before any producers. Registration/dispatch are owner-task only. */
+bool app_event_init(void);
+bool app_event_register(app_event_cb_t cb);
 void app_event_unregister(app_event_cb_t cb);
-void app_event_fire(app_event_t event, const void *data);
+/** Task-safe; state signals coalesce, key FIFO overflow returns false. Not an ISR API. */
+bool app_event_fire(app_event_t event, const void *data);
+uint32_t app_event_dropped_keys(void);
 /* Dispatch queued events from the LVGL owner task. */
 void app_event_process(void);
 

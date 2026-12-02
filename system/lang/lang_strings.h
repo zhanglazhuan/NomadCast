@@ -316,5 +316,11 @@ enum {
     /* Settings — General (country/region) */
     STR_COUNTRY_REGION,
 
+    /* System — battery protection */
+    STR_BATTERY_LOW,
+    STR_BATTERY_LOW_WARN,
+    STR_BATTERY_SHUTDOWN,
+    STR_BATTERY_BOOT_BLOCKED,
+
     STR_COUNT
 };

@@ -25,8 +25,8 @@ extern "C" {
  * Types
  * ======================================================================== */
 
-typedef void (*app_start_fn)(lv_obj_t *root, lv_group_t *group);
-typedef void (*app_stop_fn)(void);
+typedef bool (*app_start_fn)(lv_obj_t *root, lv_group_t *group);
+typedef bool (*app_stop_fn)(void);
 typedef bool (*app_back_fn)(void);               /* true = back consumed */
 typedef bool (*app_factory_reset_fn)(void);
 typedef void (*app_ui_unavailable_fn)(void);
@@ -46,6 +46,8 @@ typedef enum {
 } app_category_t;
 
 typedef enum {
+    APP_STATE_STARTING,
+    APP_STATE_STOPPING,
     APP_STATE_STOPPED,       /* App is not running */
     APP_STATE_UI_VISIBLE,    /* App UI is visible and safe to use */
     APP_STATE_UI_HIDDEN      /* App is running but UI is not safe to call */
@@ -93,7 +95,8 @@ bool app_manager_factory_reset_all(void);
 int app_manager_show(on_app_manager_close_fn close_cb, lv_obj_t *root,
                      lv_group_t *group, const char *app_name);
 
-/** @brief Force-stop the currently running app. */
+/** Request cooperative stop, bypassing back navigation. Resources remain owned
+ *  by the app until stop_func returns true. start_func returns false on failure. */
 void app_manager_delete(void);
 
 /** @brief Request the current app to close (via its back_func). */

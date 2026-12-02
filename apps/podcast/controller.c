@@ -46,7 +46,6 @@ static void dl_scratch_path(const char *aac_path, char *out, int out_sz);
  * All mutable state lives here; no static globals.
  * ══════════════════════════════════════════════════════════════════════════ */
 
-#define DL_DONE_RING         32
 #define RSS_BLACKLIST_MAX     32
 /* How long a channel stays blacklisted after a failed RSS fetch.  A transient
  * failure (one slow fetch, a brief server hiccup) must not permanently hide a
@@ -58,20 +57,17 @@ static void dl_scratch_path(const char *aac_path, char *out, int out_sz);
 typedef struct {
     TaskHandle_t      task_handle;
     SemaphoreHandle_t sem;
-    bool              running;
-    volatile int      speed_bps;
-    volatile bool     active;
-    volatile int      avg_bps;
-    volatile int      cur_remaining;
-    volatile int      bytes_per_audio_sec;
-    volatile bool     status_dirty;
-    volatile int      current_task_id;
-    volatile bool     abort_current;
-    volatile bool     yield_to_audio;
-    volatile bool     user_paused;
-    volatile int      done_ids[DL_DONE_RING];
-    volatile int      done_head;
-    volatile int      done_tail;
+    _Atomic bool      running;
+    _Atomic int      speed_bps;
+    _Atomic bool     active;
+    _Atomic int      avg_bps;
+    _Atomic int      cur_remaining;
+    _Atomic int      bytes_per_audio_sec;
+    _Atomic bool     status_dirty;
+    _Atomic int      current_task_id;
+    _Atomic bool     abort_current;
+    _Atomic bool     yield_to_audio;
+    _Atomic bool     user_paused;
 } DownloadCtx;
 
 /* ── Artwork download worker state ──────────────────────────────────── */
@@ -83,8 +79,8 @@ typedef struct {
 typedef struct {
     TaskHandle_t      task_handle;
     SemaphoreHandle_t sem;
-    volatile bool     running;
-    volatile bool     busy;          /* true while the worker owns `jobs` */
+    _Atomic bool     running;
+    _Atomic bool     busy;          /* true while the worker owns `jobs` */
     ArtworkJob       *jobs;          /* batch being downloaded (owned by worker) */
     int               job_count;
 } ArtworkCtx;
@@ -94,7 +90,7 @@ typedef struct PodcastCtrlCtx {
     /* RSS feed bridge */
     char       feed_url[2048];
     rss_feed_t feed_result;
-    bool       feed_pending, feed_done, feed_ok;
+    _Atomic bool feed_pending, feed_done, feed_ok;
     int        feed_channel_id;
     int        feed_offset;          /* pagination offset (0-indexed) */
     int        feed_limit;           /* pagination page size */
@@ -103,14 +99,14 @@ typedef struct PodcastCtrlCtx {
     int        rss_blacklist_count;
     SemaphoreHandle_t rss_sem;
     TaskHandle_t rss_task;
-    volatile bool rss_running;
+    _Atomic bool rss_running;
     /* Download worker */
     DownloadCtx dl;
     /* Artwork download worker */
     ArtworkCtx art;
 } PodcastCtrlCtx;
 
-static volatile bool s_storage_suspended;
+static _Atomic bool s_storage_suspended;
 static bool s_downloads_were_paused;
 
 extern PodcastApp g_podcast_app;
@@ -245,11 +241,11 @@ static void dl_resume_pending(PodcastApp *app);
 static void dl_worker_start(PodcastApp *app);
 static void rss_worker_task(void *arg) {
     PodcastCtrlCtx *c = (PodcastCtrlCtx *)arg;
-    while (c->rss_running) {
+    while (__atomic_load_n(&c->rss_running, __ATOMIC_ACQUIRE)) {
         if (xSemaphoreTake(c->rss_sem, portMAX_DELAY) == pdTRUE && c->rss_running)
             controller_process_rss();
     }
-    c->rss_task = NULL;
+    __atomic_store_n(&c->rss_task, NULL, __ATOMIC_RELEASE);
     vTaskDelete(NULL);
 }
 
@@ -257,7 +253,7 @@ static void rss_worker_task(void *arg) {
 
 static void artwork_worker_task(void *arg) {
     PodcastCtrlCtx *c = (PodcastCtrlCtx *)arg;
-    while (c->art.running) {
+    while (__atomic_load_n(&c->art.running, __ATOMIC_ACQUIRE)) {
         if (xSemaphoreTake(c->art.sem, portMAX_DELAY) == pdTRUE && c->art.running) {
             ArtworkJob *jobs = c->art.jobs;
             int n = c->art.job_count;
@@ -279,7 +275,7 @@ static void artwork_worker_task(void *arg) {
             app_event_fire(APP_EVENT_ARTWORK_READY, NULL);
         }
     }
-    c->art.task_handle = NULL;
+    __atomic_store_n(&c->art.task_handle, NULL, __ATOMIC_RELEASE);
     vTaskDelete(NULL);
 }
 
@@ -322,6 +318,7 @@ static void artwork_schedule_download(struct PodcastApp *app) {
 static void on_wifi_event(app_event_t event, const void *data)
 {
     (void)data;
+    if (g_podcast_app.stopping) return;
     if (event == APP_EVENT_WIFI_DISCONNECTED) {
         podcast_model_set_net_state(&g_podcast_app, NET_STATE_OFFLINE, NULL);
     } else if (event == APP_EVENT_WIFI_CONNECTED) {
@@ -413,12 +410,14 @@ void podcast_controller_init(struct PodcastApp *app) {
      * cache in the background so the network list never blocks the LVGL thread.
      * If it fails to start, cards fall back to the solid-color placeholder. */
     ctx->art.sem = xSemaphoreCreateCounting(8, 0);
+    ctx->art.running = true;
     if (ctx->art.sem &&
         xTaskCreatePinnedToCore(artwork_worker_task, "podcast_art", 10240, ctx, 4,
                                 &ctx->art.task_handle, 1) == pdPASS) {
         ctx->art.running = true;
     } else {
         if (ctx->art.sem) { vSemaphoreDelete(ctx->art.sem); ctx->art.sem = NULL; }
+        ctx->art.running = false;
         ESP_LOGW(TAG, "artwork worker init failed — artwork stays placeholder");
     }
 
@@ -429,39 +428,34 @@ void podcast_controller_init(struct PodcastApp *app) {
     sleep_monitor_set_power_off_check(ctl_auto_power_off_allowed);
 }
 
-void podcast_controller_deinit(struct PodcastApp *app) {
-    if (app->controller) {
-        PodcastCtrlCtx *ctx = app->controller->ctx;
-        /* Stop download worker */
-        if (ctx) {
-            ctx->rss_running = false;
-            if (ctx->rss_sem) xSemaphoreGive(ctx->rss_sem);
-            for (int i = 0; i < 18000 && ctx->rss_task; i++) vTaskDelay(pdMS_TO_TICKS(10));
-            if (ctx->rss_sem) { vSemaphoreDelete(ctx->rss_sem); ctx->rss_sem = NULL; }
-            ctx->dl.running = false;
-            ctx->dl.abort_current = true;
-            if (ctx->dl.sem) xSemaphoreGive(ctx->dl.sem);
-            for (int i = 0; i < 18000 && ctx->dl.task_handle; i++)
-                vTaskDelay(pdMS_TO_TICKS(10));
-            if (ctx->dl.sem) {
-                vSemaphoreDelete(ctx->dl.sem);
-                ctx->dl.sem = NULL;
-            }
-            /* Stop artwork worker and release its job batch (if any) */
-            ctx->art.running = false;
-            if (ctx->art.sem) xSemaphoreGive(ctx->art.sem);
-            for (int i = 0; i < 18000 && ctx->art.task_handle; i++)
-                vTaskDelay(pdMS_TO_TICKS(10));
-            if (ctx->art.sem) { vSemaphoreDelete(ctx->art.sem); ctx->art.sem = NULL; }
-            if (ctx->art.jobs) { free(ctx->art.jobs); ctx->art.jobs = NULL; }
-            free(ctx);
-            app->controller->ctx = NULL;
-        }
-        backend_deinit();
-        app_event_unregister(on_wifi_event);
-        free(app->controller);
-        app->controller = NULL;
+bool podcast_controller_deinit(struct PodcastApp *app) {
+    if (!app || !app->controller) return true;
+    PodcastCtrlCtx *ctx = app->controller->ctx;
+    app_event_unregister(on_wifi_event);
+    http_client_cancel_pending();
+    if (ctx) {
+        __atomic_store_n(&ctx->rss_running, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctx->dl.running, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctx->art.running, false, __ATOMIC_RELEASE);
+        ctx->dl.abort_current = true;
+        if (ctx->rss_sem) xSemaphoreGive(ctx->rss_sem);
+        if (ctx->dl.sem) xSemaphoreGive(ctx->dl.sem);
+        if (ctx->art.sem) xSemaphoreGive(ctx->art.sem);
+        /* Workers publish NULL only after their last context/resource access. */
+        if (__atomic_load_n(&ctx->rss_task, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&ctx->dl.task_handle, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&ctx->art.task_handle, __ATOMIC_ACQUIRE)) return false;
+        if (ctx->rss_sem) vSemaphoreDelete(ctx->rss_sem);
+        if (ctx->dl.sem) vSemaphoreDelete(ctx->dl.sem);
+        if (ctx->art.sem) vSemaphoreDelete(ctx->art.sem);
+        free(ctx->art.jobs);
+        free(ctx);
     }
+    backend_deinit();
+    sleep_monitor_set_power_off_check(NULL);
+    free(app->controller);
+    app->controller = NULL;
+    return true;
 }
 
 /* ── Network load ────────────────────────────────────────────────────── */
@@ -848,15 +842,26 @@ static int dl_take_next_pending(PodcastApp *app, char *url, int url_sz,
     PodcastModel *m = app->model;
     if (!m) return -1;
     podcast_model_download_lock(app);
-    for (int i = 0; i < m->download_task_count; i++) {
+    int best = -1;
+    for (int i = 0; i < m->download_task_count; ++i) {
         DownloadTask *t = &m->download_tasks[i];
-        if (t->status != DOWNLOAD_STATUS_PENDING) continue;
-        if (!t->audio_url[0] || !t->file_path[0]) continue;
+        if (t->status == DOWNLOAD_STATUS_PENDING && t->audio_url[0] && t->file_path[0] &&
+            (best < 0 || t->id < m->download_tasks[best].id)) best = i;
+    }
+    if (best >= 0) {
+        DownloadTask *t = &m->download_tasks[best];
         snprintf(url,  url_sz,  "%s", t->audio_url);
         snprintf(path, path_sz, "%s", t->file_path);
         int id = t->id;
         t->status   = DOWNLOAD_STATUS_DOWNLOADING;
         t->progress = 0;
+        /* Publish the claim before cancellation can observe this task. Never
+         * clear abort_current later: the owner may cancel during checkpoint I/O. */
+        PodcastCtrlCtx *ctx = ctl_ctx(app);
+        ctx->dl.current_task_id = id;
+        ctx->dl.abort_current = false;
+        ctx->dl.yield_to_audio = false;
+        ctx->dl.active = true;
         podcast_model_download_unlock(app);
         task_store_update(app, id);
         return id;
@@ -865,14 +870,20 @@ static int dl_take_next_pending(PodcastApp *app, char *url, int url_sz,
     return -1;
 }
 
-/* Producer side of the completion ring (worker/CPU1). */
-static void dl_done_push(PodcastCtrlCtx *ctx, int task_id)
+/* Completion stays in the authoritative task array until the UI indexes it. */
+static void dl_done_push(PodcastApp *app, int task_id)
 {
-    if (!ctx) return;
-    int nh = (ctx->dl.done_head + 1) % DL_DONE_RING;
-    if (nh == ctx->dl.done_tail) return;
-    ctx->dl.done_ids[ctx->dl.done_head] = task_id;
-    ctx->dl.done_head = nh;
+    podcast_model_download_lock(app);
+    int idx = dl_find_index(app->model, task_id);
+    if (idx >= 0) app->model->download_tasks[idx].library_pending = true;
+    podcast_model_download_unlock(app);
+}
+
+static bool dl_keep_running(void *arg)
+{
+    PodcastCtrlCtx *ctx = arg;
+    return ctx->dl.running && !ctx->dl.abort_current &&
+           !ctx->dl.user_paused && !s_storage_suspended;
 }
 
 static void dl_worker_task(void *arg)
@@ -885,26 +896,18 @@ static void dl_worker_task(void *arg)
     static char s_url[1024];
     static char s_path[512];
 
-    while (ctx->dl.running) {
+    while (__atomic_load_n(&ctx->dl.running, __ATOMIC_ACQUIRE)) {
         xSemaphoreTake(ctx->dl.sem, pdMS_TO_TICKS(5000));
+        if (!s_storage_suspended) task_store_retry_dirty(app);
 
         /* Drain all PENDING tasks this wake (serial — one transfer at a time).
          * dl_take_next_pending re-scans the model each iteration, so a task
          * added mid-drain is picked up here too. */
-        while (ctx->dl.running) {
+        while (__atomic_load_n(&ctx->dl.running, __ATOMIC_ACQUIRE)) {
+            ctx->dl.active = false;
+            ctx->dl.current_task_id = -1;
             PodcastApp *app = &g_podcast_app;
             if (!app || !app->model) break;
-
-            /* Playback and download now run concurrently: the download's buffers
-             * are PSRAM-backed, so a playing track no longer blocks the worker.
-             * A *paused* (not playing) pipeline still gets released below to
-             * reclaim its DRAM — its position is saved for in-place resume. */
-            if (audio_player_is_active() && !audio_player_is_playing() &&
-                !audio_player_is_local_source() && audio_player_memory_pressure()) {
-                ESP_LOGW(TAG, "dl: releasing paused audio pipeline under DRAM pressure");
-                audio_player_release();
-                vTaskDelay(pdMS_TO_TICKS(300));
-            }
 
             /* User-requested pause — wait for resume signal */
             if (s_storage_suspended || ctx->dl.user_paused) {
@@ -916,17 +919,10 @@ static void dl_worker_task(void *arg)
                                                      s_path, sizeof(s_path));
             if (task_id < 0) break;   /* nothing pending */
 
-            /* A paused local M4A keeps its decoder alive for in-place resume, but
-             * that holds DRAM the download needs. Now that a task is queued,
-             * release the paused pipeline (position is saved) so the download can
-             * proceed; a later resume rebuilds and re-seeks from that offset.
-             * Only PAUSED audio is released — a playing track stays untouched. */
-            if (audio_player_is_active() && !audio_player_is_playing() &&
-                audio_player_is_local_source()) {
-                ESP_LOGI(TAG, "dl: releasing paused local audio to download");
-                audio_player_release();
-                vTaskDelay(pdMS_TO_TICKS(100));
-            }
+            /* Only the UI owner may inspect/destroy the pipeline. A request is
+             * rechecked there, so a concurrent resume is never torn down. */
+            audio_player_request_release_paused();
+            vTaskDelay(pdMS_TO_TICKS(20));
 
             audio_player_log_memory("before-download");
             ESP_LOGI(TAG, "dl: downloading task %d → %s", task_id, s_path);
@@ -946,10 +942,6 @@ static void dl_worker_task(void *arg)
                          (int)ps, ps_name, (int)ap.rssi);
             }
 
-            ctx->dl.current_task_id = task_id;
-            ctx->dl.abort_current   = false;
-            ctx->dl.yield_to_audio  = false;
-            ctx->dl.active          = true;
             /* Retry transient failures (connect abort, dropped socket) a few
              * times before marking FAILED — but stop immediately if the user
              * cancelled (ctx->dl.abort_current) or audio started (ctx->dl.yield_to_audio). */
@@ -977,10 +969,10 @@ static void dl_worker_task(void *arg)
                 ok = true;
             }
             g_dl_cb_ctx = &ctx->dl;
-            for (int attempt = 1; attempt <= DL_MAX_ATTEMPTS && !ok; attempt++) {
+            for (int attempt = 1; attempt <= DL_MAX_ATTEMPTS && !ok && dl_keep_running(ctx); attempt++) {
                 ok = http_download_to_file(s_url, s_scratch, dl_progress_cb);
                 if (ok) finalize = true;
-                if (ok || ctx->dl.abort_current || ctx->dl.yield_to_audio) break;
+                if (ok || !dl_keep_running(ctx) || ctx->dl.yield_to_audio) break;
                 if (attempt < DL_MAX_ATTEMPTS) {
                     ESP_LOGW(TAG, "dl: task %d attempt %d/%d failed — retrying",
                              task_id, attempt, DL_MAX_ATTEMPTS);
@@ -988,8 +980,7 @@ static void dl_worker_task(void *arg)
                 }
             }
             g_dl_cb_ctx             = NULL;
-            ctx->dl.active          = false;
-            ctx->dl.current_task_id = -1;
+
             ctx->dl.speed_bps       = 0;
             ctx->dl.cur_remaining   = 0;
 
@@ -1017,8 +1008,8 @@ static void dl_worker_task(void *arg)
             int remux_dur = 0;
             if (ok && finalize) {
                 dl_set_finalizing(app, task_id, true);
-                ok = mp4_remux_to_adts(s_scratch, s_path, &remux_dur) ||
-                     mp4_copy_file(s_scratch, s_path);
+                ok = mp4_remux_to_adts(s_scratch, s_path, &remux_dur, dl_keep_running, ctx) ||
+                     (dl_keep_running(ctx) && mp4_copy_file(s_scratch, s_path, dl_keep_running, ctx));
                 dl_set_finalizing(app, task_id, false);
                 if (ok) remove(s_scratch);
                 else ESP_LOGE(TAG, "dl: task %d remux/copy failed", task_id);
@@ -1035,9 +1026,12 @@ static void dl_worker_task(void *arg)
                     if (di >= 0) app->model->download_tasks[di].duration_sec = remux_dur;
                     podcast_model_download_unlock(app);
                 }
-                dl_set_status(app, task_id, DOWNLOAD_STATUS_COMPLETED, 100);
+                if (!dl_set_status(app, task_id, DOWNLOAD_STATUS_COMPLETED, 100)) {
+                    remove(s_path); remove(s_scratch);
+                    continue;
+                }
                 task_store_update(app, task_id);
-                dl_done_push(ctx, task_id);   /* hand off to CPU0 for event + cache */
+                dl_done_push(app, task_id);   /* hand off to CPU0 for event + cache */
                 ESP_LOGI(TAG, "dl: task %d OK", task_id);
             } else if (ctx->dl.yield_to_audio) {
                 /* Paused for playback: keep PENDING (in RAM only — avoid an SD
@@ -1074,8 +1068,10 @@ static void dl_worker_task(void *arg)
             }
         }
     }
-    ctx->dl.task_handle = NULL;
+    ctx->dl.active = false;
+    ctx->dl.current_task_id = -1;
     ctx->dl.running = false;
+    __atomic_store_n(&ctx->dl.task_handle, NULL, __ATOMIC_RELEASE);
     vTaskDelete(NULL);
 }
 
@@ -1188,7 +1184,7 @@ int podcast_dl_bytes_per_audio_sec(void) {
 
 void controller_process_download(void)
 {
-    if (s_storage_suspended) return;
+    if (s_storage_suspended || g_podcast_app.stopping) return;
     PodcastApp *app = &g_podcast_app;
     PodcastCtrlCtx *ctx = ctl_ctx(app);
     if (!app || !app->model || !ctx) return;
@@ -1201,30 +1197,31 @@ void controller_process_download(void)
         lv_status_bar_set_download_active(sb, active);
     }
 
-    /* Drain completed-download notifications from the worker: the worker already
-     * set status=COMPLETED; here (on the LVGL thread) we fire the UI event and
-     * add the finished episode to the local cache. Looked up by task_id from the
-     * model (the single source of truth). */
-    PodcastModel *m = app->model;
-    while (ctx->dl.done_tail != ctx->dl.done_head) {
-        int task_id = ctx->dl.done_ids[ctx->dl.done_tail];
-        ctx->dl.done_tail = (ctx->dl.done_tail + 1) % DL_DONE_RING;
-
-        int idx = dl_find_index(m, task_id);
-        if (idx < 0) continue;   /* deleted before we processed the notification */
-        DownloadTask *t = &m->download_tasks[idx];
-        cache_local_add(app, t->channel_id, t->channel_title,
-                        t->episode_id, t->episode_title, t->audio_url,
-                        t->duration_sec, t->file_path, t->collection_id,
-                        t->pub_date);
-        ESP_LOGI(TAG, "process_dl: firing DOWNLOAD_COMPLETED (task %d)", task_id);
+    /* Bound per-iteration indexing work; pending items survive UI stalls. */
+    for (int budget = 0; budget < 2; ++budget) {
+        DownloadTask done;
+        bool found = false;
+        podcast_model_download_lock(app);
+        for (int i = 0; i < app->model->download_task_count; ++i) {
+            DownloadTask *t = &app->model->download_tasks[i];
+            if (!t->library_pending) continue;
+            done = *t;
+            t->library_pending = false;
+            found = true;
+            break;
+        }
+        podcast_model_download_unlock(app);
+        if (!found) break;
+        cache_local_add(app, done.channel_id, done.channel_title,
+                        done.episode_id, done.episode_title, done.audio_url,
+                        done.duration_sec, done.file_path, done.collection_id,
+                        done.pub_date);
         app_event_fire(APP_EVENT_DOWNLOAD_COMPLETED, NULL);
     }
 
     /* A failure (set by the worker) never reaches the done-ring, so refresh the
      * UI here so the stats card leaves its stale "downloading" snapshot. */
-    if (ctx->dl.status_dirty) {
-        ctx->dl.status_dirty = false;
+    if (__atomic_exchange_n(&ctx->dl.status_dirty, false, __ATOMIC_ACQ_REL)) {
         app_event_fire(APP_EVENT_DOWNLOAD_CHANGED, NULL);
     }
 }
@@ -1244,26 +1241,24 @@ void podcast_controller_cancel_download_tasks(struct PodcastApp *app, const int 
 
     for (int k = 0; k < n; k++) {
         int tid = ids[k];
+        char path[512] = {0};
+        podcast_model_download_lock(app);
         int idx = dl_find_index(m, tid);
-        if (idx < 0) continue;
-
-        DownloadTask *t = &m->download_tasks[idx];
-        download_status_t s = t->status;
-        if (s != DOWNLOAD_STATUS_PENDING && s != DOWNLOAD_STATUS_DOWNLOADING) continue;
-
-        if (ctx->dl.active && ctx->dl.current_task_id == tid) {
-            /* In-flight: signal the worker to abort. It stops the transfer,
-             * unlinks its own partial file, and (finding the record gone) skips
-             * the status write. */
-            ctx->dl.abort_current = true;
-            ESP_LOGI(TAG, "cancel: aborting active download task %d", tid);
-        } else {
-            /* PENDING (not started yet): remove any partial file left on disk. */
-            if (t->file_path[0]) remove(t->file_path);
+        bool cancellable = idx >= 0 && m->download_tasks[idx].status <= DOWNLOAD_STATUS_DOWNLOADING;
+        if (cancellable) snprintf(path, sizeof(path), "%s", m->download_tasks[idx].file_path);
+        podcast_model_download_unlock(app);
+        if (!cancellable) continue;
+        /* Publish deletion before cancelling/removing bytes. Failed persistence
+         * leaves the live task intact and retryable. */
+        if (!task_store_delete(app, tid)) {
+            ESP_LOGE(TAG, "cancel: cannot persist deletion of task %d", tid);
+            continue;
         }
-
-        /* Delete persisted JSON + in-memory record (won't resurrect on reboot). */
-        task_store_delete(app, tid);
+        if (ctx->dl.current_task_id == tid && ctx->dl.active) ctx->dl.abort_current = true;
+        else if (path[0]) {
+            remove(path);
+            char scratch[512]; dl_scratch_path(path, scratch, sizeof(scratch)); remove(scratch);
+        }
     }
 }
 
@@ -1273,7 +1268,8 @@ void podcast_controller_delete_download_records(struct PodcastApp *app, const in
 {
     if (!app || !app->model || n <= 0) return;
     for (int k = 0; k < n; k++)
-        task_store_delete(app, ids[k]);  /* unlinks only the JSON, not the audio */
+        if (!task_store_delete(app, ids[k]))
+            ESP_LOGE(TAG, "delete: checkpoint failed for task %d", ids[k]);
 }
 
 /* ── Play ─────────────────────────────────────────────────────────────── */
@@ -1526,30 +1522,23 @@ bool podcast_controller_download_episode_ex2(struct PodcastApp *app, const char 
     PodcastCtrlCtx *ctx = ctl_ctx(app);
     if (!ctx) return false;
 
-    /* Build the SD destination path (shared with playback lookup). */
-    char path[1536];
-    podcast_local_audio_path(channel_title, title, path, sizeof(path));
-
-    /* Ensure download worker is running */
+    /* Keep this submission scratch off the 8 KB LVGL owner stack. */
+    struct { char path[1536]; char proxy_url[2560]; } *scratch = malloc(sizeof(*scratch));
+    if (!scratch) return false;
+    podcast_local_audio_path(channel_title, title, scratch->path, sizeof(scratch->path));
     if (!ctx->dl.running) dl_worker_start(app);
+    podcast_download_url(scratch->proxy_url, sizeof(scratch->proxy_url), url);
 
-    /* Route audio download through the proxy server. */
-    char proxy_url[2560];
-    podcast_download_url(proxy_url, sizeof(proxy_url), url);
-
-    /* Persist to SD + model array — file-backed, survives reboot. The task is
-     * now a PENDING entry in download_tasks (the worker's source of truth). */
-    int task_id = task_store_create(app, title, channel_title,
-                                     dur, path, proxy_url,
+    int task_id = task_store_create(app, title, channel_title, dur,
+                                     scratch->path, scratch->proxy_url,
                                      ep_id, ch_id, col_id, pub_date);
+    free(scratch);
     if (task_id < 0) {
         ESP_LOGE(TAG, "dl: task_store_create failed");
         return false;
     }
-
-    /* Wake the worker — it scans download_tasks for PENDING and downloads. */
     if (ctx->dl.sem) xSemaphoreGive(ctx->dl.sem);
-    ESP_LOGI(TAG, "dl: task %d created '%s' → %s", task_id, title, path);
+    ESP_LOGI(TAG, "dl: task %d created '%s'", task_id, title);
     return true;
 }
 

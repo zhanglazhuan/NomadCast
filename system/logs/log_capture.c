@@ -34,13 +34,17 @@ static void on_app_event(app_event_t event, const void *data)
         log_event("sys", "download_changed", NULL);
         break;
 
-    case APP_EVENT_BATTERY_CHANGED: {
+    case APP_EVENT_BATTERY_CHANGED:
+    case APP_EVENT_BATTERY_LOW:
+    case APP_EVENT_BATTERY_CRITICAL: {
         const app_event_battery_t *b = (const app_event_battery_t *)data;
         if (b) {
             char buf[64];
             snprintf(buf, sizeof(buf), "{\"pct\":%d,\"chg\":%s}",
                      b->percent, b->charging ? "true" : "false");
-            log_event("sys", "battery", buf);
+            const char *name = event == APP_EVENT_BATTERY_LOW ? "battery_low" :
+                               event == APP_EVENT_BATTERY_CRITICAL ? "battery_critical" : "battery";
+            log_event("sys", name, buf);
         }
         break;
     }

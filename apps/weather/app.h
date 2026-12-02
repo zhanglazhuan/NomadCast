@@ -11,6 +11,7 @@ typedef struct WeatherApp {
     struct WeatherModel* model;
     struct WeatherView* view;
     struct WeatherController* controller;
+    bool stopping;
 } WeatherApp;
 
 extern WeatherApp g_weather_app;
