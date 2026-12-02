@@ -26,3 +26,6 @@ jobs:
 
       - name: Check built firmware size
         run: python3 tools/check_firmware_size.py build/NomadCast.bin
+
+      - name: Verify font resource and fallback
+        run: python3 tests/font_resource/test_font_resource.py

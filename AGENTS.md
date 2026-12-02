@@ -13,6 +13,12 @@ retained in each task rather than an SPSC ID ring. `system/wifi/wifi_hal.c` owns
 WiFi; runtime UI operations use its nonblocking API. App start/stop callbacks
 return `bool`; a false stop result means workers still own resources.
 
+The large Harmony font is a separate `fonts` data partition, generated from
+`system/uilv/fonts/font_harmony.c` during the build. Normal `idf.py flash` writes
+both the app and `build/font_resource/fonts.bin`; `app-flash`/application OTA do
+not install fonts. After adopting this layout, perform one full flash before
+using app-only OTA. See PROGRAM.md for the resource compatibility contract.
+
 ## Project Overview
 
 NomadCast — ESP32-S3 smart podcast player firmware for the **Leisound V1** board.
