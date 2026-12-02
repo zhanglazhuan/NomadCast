@@ -9,12 +9,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify dependencies
+        run: |
+          git submodule status --recursive
+          test -d vendor/esp-adf/components
+
       - name: Build firmware
         uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: v5.5.3
           target: esp32s3
-          submodules: recursive
           command: idf.py build
+
       - name: Check built firmware size
         run: python3 tools/check_firmware_size.py build/NomadCast.bin
