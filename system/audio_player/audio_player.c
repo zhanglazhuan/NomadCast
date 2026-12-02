@@ -514,9 +514,9 @@ static void capture_position(void) {
      * point, making the progress bar count up from 0 instead of resuming). */
     if (s_audio_player_ctx.i2s) {
         audio_element_info_t info = {0};
-        if (audio_element_getinfo(s_player.i2s, &info) == ESP_OK &&
+        if (audio_element_getinfo(s_audio_player_ctx.i2s, &info) == ESP_OK &&
             info.sample_rates > 0 && info.channels > 0 && info.bits >= 8) {
-            s_player.resume_sec = s_player.base_sec +
+            s_audio_player_ctx.resume_sec = s_audio_player_ctx.base_sec +
                 (int)(info.byte_pos / (info.sample_rates *
                                        info.channels * (info.bits / 8)));
             s_audio_player_ctx.last_time_sec = s_audio_player_ctx.resume_sec;
@@ -926,7 +926,7 @@ void audio_player_process(void)
                 info.channels <= 2 &&
                 (info.bits == 8 || info.bits == 16 ||
                  info.bits == 24 || info.bits == 32)) {
-                err = i2s_stream_set_clk(s_player.i2s, info.sample_rates,
+                err = i2s_stream_set_clk(s_audio_player_ctx.i2s, info.sample_rates,
                                          info.bits, info.channels);
             } else {
                 err = ESP_ERR_INVALID_ARG;
@@ -1176,9 +1176,9 @@ bool audio_player_is_playing(void) { return s_audio_player_ctx.playing; }
 int audio_player_get_position_sec(void) {
     if (s_audio_player_ctx.pipeline && s_audio_player_ctx.playing && s_audio_player_ctx.i2s) {
         audio_element_info_t info = {0};
-        if (audio_element_getinfo(s_player.i2s, &info) == ESP_OK &&
+        if (audio_element_getinfo(s_audio_player_ctx.i2s, &info) == ESP_OK &&
             info.sample_rates > 0 && info.channels > 0 && info.bits >= 8) {
-            s_player.last_time_sec = s_player.base_sec +
+            s_audio_player_ctx.last_time_sec = s_audio_player_ctx.base_sec +
                 (int)(info.byte_pos / (info.sample_rates *
                                        info.channels * (info.bits / 8)));
         }
