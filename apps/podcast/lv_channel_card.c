@@ -10,6 +10,11 @@
  *   └──────────────────────────────────────────┘
  */
 #include <stdio.h>
+#include <string.h>
+#include <inttypes.h>
+#include "ui_identity.h"
+#include "storage_paths.h"
+
 #include "lv_channel_card.h"
 #include "lang.h"
 
@@ -28,7 +33,7 @@ lv_obj_t *lv_channel_card_create(lv_obj_t *parent, const Channel *a) {
     lv_obj_set_style_bg_color(card, lv_color_hex(0xF0F0F0), 0);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scrollbar_mode(card, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_user_data(card, (void *)(uintptr_t)a->id);
+    if (!podcast_ui_set_key(card, a->id)) { lv_obj_delete(card); return NULL; }
     lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
 
     /* ── Top row: cover (left) + title (right) ─────────────────────────── */
@@ -59,8 +64,9 @@ lv_obj_t *lv_channel_card_create(lv_obj_t *parent, const Channel *a) {
      * On  → LVGL loads the cached PNG from SD asynchronously. */
 #if LV_CHANNEL_CARD_SHOW_ARTWORK
     char art_lvgl[256];
-    snprintf(art_lvgl, sizeof(art_lvgl),
-             "S:.nomadcast/cache/artwork/%d.jpg", a->collection_id);
+    const char *art_base=PODCAST_CACHE_DIR;
+    if(!strncmp(art_base,"/sdcard/",8))art_base+=8;
+    snprintf(art_lvgl,sizeof(art_lvgl),"S:%s/artwork/%" PRIu64 ".jpg",art_base,a->collection_id);
     lv_image_set_src(cover, art_lvgl);
 #endif
 

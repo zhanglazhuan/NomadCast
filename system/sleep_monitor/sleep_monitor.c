@@ -22,6 +22,7 @@ typedef struct {
     int timeout_min;
     int power_off_min;
     bool is_sleeping;
+    bool inhibited;
     uint64_t last_activity_ms;
     gpio_num_t power_pin;
     sleep_monitor_wake_cb_t wake_cb;
@@ -72,6 +73,7 @@ static void on_button_event(input_event_t event, void *user_data)
 
 static void enter_sleep(void)
 {
+    if (s_sleep_monitor_ctx.inhibited) return;
     if (s_sleep_monitor_ctx.is_sleeping) return;
 
     /* Notify subsystems before blanking display */
@@ -101,6 +103,10 @@ static void enter_sleep(void)
 static void idle_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
+    if (s_sleep_monitor_ctx.inhibited) {
+        sleep_monitor_notify_activity();
+        return;
+    }
 
     uint64_t now_ms = esp_timer_get_time() / 1000;
     uint64_t elapsed_ms = now_ms - s_sleep_monitor_ctx.last_activity_ms;
@@ -236,6 +242,12 @@ void sleep_monitor_set_power_off_action(sleep_monitor_power_off_action_t cb)
 void sleep_monitor_notify_activity(void)
 {
     s_sleep_monitor_ctx.last_activity_ms = esp_timer_get_time() / 1000;
+}
+
+void sleep_monitor_set_inhibited(bool inhibited)
+{
+    s_sleep_monitor_ctx.inhibited = inhibited;
+    if (inhibited) sleep_monitor_notify_activity();
 }
 
 bool sleep_monitor_is_sleeping(void)

@@ -13,6 +13,7 @@ struct _lv_font_t;
 extern const struct _lv_font_t *g_cjk_font;
 
 #include <stdbool.h>
+#include "identity.h"
 #include <stdint.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -32,9 +33,9 @@ typedef enum {
 
 typedef struct {
     int     id;
-    int     episode_id;
-    int     channel_id;
-    int     collection_id;
+    podcast_key_t episode_id;
+    podcast_key_t channel_id;
+    uint64_t collection_id;
     char    episode_title[256];   /* match Episode.title[256] — 128 truncated long
                                      CJK titles mid-UTF-8, forking a duplicate
                                      "identical" local episode (资讯早7点 bug) */
@@ -42,7 +43,6 @@ typedef struct {
     download_status_t status;
     int     progress;
     int     duration_sec;
-    bool    library_pending;    /* worker publishes completion; UI acknowledges indexing */
     bool    persist_dirty;      /* latest state still needs a durable checkpoint */
     bool    finalizing;          /* transient (never persisted): HTTP bytes are done,
                                     the worker is now remuxing MP4→ADTS to disk */
@@ -69,8 +69,8 @@ typedef enum {
 /* ── Channel (podcast show) ──────────────────────────────────────────────── */
 
 typedef struct {
-    int     id;
-    int     collection_id;    /* Apple collectionId */
+    podcast_key_t id;
+    uint64_t collection_id;    /* Apple collectionId */
     char    title[256];
     char    artist[128];
     char    feed_url[2048];   /* RSS feed URL */
@@ -88,9 +88,13 @@ typedef struct {
 /* ── Episode (single podcast episode) ───────────────────────────────────── */
 
 typedef struct {
-    int     id;
-    int     channel_id;
-    int     collection_id;
+    podcast_key_t id;
+    int64_t storage_order; /* opaque SQL keyset ordering value */
+    int asset_task_id; /* content generation used by durable deletion barriers */
+    podcast_key_t url_alias; /* exact enclosure URL alias for GUID backfill */
+    char file_path[512]; /* existing audio never needs renaming during migration */
+    podcast_key_t channel_id;
+    uint64_t collection_id;
     long long track_id;       /* Apple trackId */
     char    title[256];
     char    audio_url[2048];
@@ -145,23 +149,26 @@ typedef struct PodcastModel {
 
     SearchResults search_results;
 
+    Channel current_channel_snapshot;
     Channel *current_channel;
+    podcast_key_t current_channel_id; /* stable across array replacement/realloc */
     Episode *current_channel_episodes;
     int      current_channel_episode_count;
     int      current_channel_total_episodes;  /* total in RSS feed (may be > episode_count) */
 
     Channel *local_channels;
     int      local_channel_count;
-    Episode *local_episodes;
-    int      local_episode_count;
+    Episode *lookup_episode; /* one on-demand SQL row */
+    Channel *lookup_channel; /* one on-demand SQL row */
     bool     local_sd_mounted;
     bool     local_has_content;
 
-    int    *queue;
+    podcast_key_t *queue;
     int     queue_count;
     int     queue_index;
     bool    player_playing;
-    int     current_episode_id;
+    podcast_key_t current_episode_id;
+    bool queue_persistent; /* false for online playback started without SD */
 
     char    search_history[10][64];
     int     search_history_count;
@@ -169,7 +176,6 @@ typedef struct PodcastModel {
     DownloadTask *download_tasks;
     int           download_task_count;
     int           download_task_capacity;
-    int           next_download_id;
     SemaphoreHandle_t task_store_mutex; /* serializes disk commits, never nested in download_mutex */
     SemaphoreHandle_t download_mutex; /* protects task array vs worker */
 
@@ -185,6 +191,13 @@ typedef struct PodcastModel {
 
 #define NETWORK_PAGE_SIZE      10
 #define EPISODES_PER_PAGE      10
+
+/* Presentation intent is independent of identity: one channel can be shown
+ * from the remote catalog and the local library at the same time. */
+typedef struct {
+    podcast_key_t channel_id;
+    bool local_view;
+} podcast_channel_ref_t;
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
@@ -208,19 +221,20 @@ void podcast_model_set_net_state(struct PodcastApp *app, net_state_t state, cons
 
 /* ── Channel queries ─────────────────────────────────────────────────────── */
 
-const Channel *podcast_model_get_channel_by_id(struct PodcastApp *app, int channel_id);
+const Channel *podcast_model_get_channel_by_id(struct PodcastApp *app, podcast_key_t channel_id);
+const Channel *podcast_model_get_channel_for_view(struct PodcastApp *app, podcast_key_t channel_id, bool local_view);
 int podcast_model_get_channel_count_by_category(struct PodcastApp *app, channel_category_t cat);
 const Channel **podcast_model_get_channels_by_category(struct PodcastApp *app, channel_category_t cat, int *out_count);
 
 /* ── Episode queries ─────────────────────────────────────────────────────── */
 
-const Episode *podcast_model_get_episode_by_id(struct PodcastApp *app, int episode_id);
-const Episode **podcast_model_get_episodes_by_channel(struct PodcastApp *app, int channel_id, int *out_count);
+const Episode *podcast_model_get_episode_by_id(struct PodcastApp *app, podcast_key_t episode_id);
+const Episode **podcast_model_get_episodes_by_channel(struct PodcastApp *app, podcast_key_t channel_id, int *out_count);
 
 /** Adopt a decoder-reported real duration (from a completed playback) into the
  *  transient network stores that may still show a wrong feed itunes:duration.
- *  Local-episode persistence is handled separately by cache_local_update_duration. */
-void podcast_model_update_episode_duration(struct PodcastApp *app, int episode_id, int duration_sec);
+ *  Local-episode persistence is handled separately by library_update_duration. */
+void podcast_model_update_episode_duration(struct PodcastApp *app, podcast_key_t episode_id, int duration_sec);
 
 /* ── Local content ───────────────────────────────────────────────────────── */
 
@@ -231,13 +245,14 @@ bool podcast_model_has_local_content(struct PodcastApp *app);
 
 /* ── Player queue ────────────────────────────────────────────────────────── */
 
-void podcast_model_set_queue(struct PodcastApp *app, const int *episode_ids, int count);
-int  podcast_model_queue_next(struct PodcastApp *app);
-int  podcast_model_queue_prev(struct PodcastApp *app);
-int  podcast_model_queue_current(struct PodcastApp *app);
+bool podcast_model_set_queue(struct PodcastApp *app, const podcast_key_t *episode_ids, int count);
+bool podcast_model_set_queue_at(struct PodcastApp *app, const podcast_key_t *ids, int count, int index);
+podcast_key_t podcast_model_queue_next(struct PodcastApp *app);
+podcast_key_t podcast_model_queue_prev(struct PodcastApp *app);
+podcast_key_t podcast_model_queue_current(struct PodcastApp *app);
 void podcast_model_set_playing(struct PodcastApp *app, bool playing);
 bool podcast_model_is_playing(struct PodcastApp *app);
-int  podcast_model_get_current_episode_id(struct PodcastApp *app);
+podcast_key_t podcast_model_get_current_episode_id(struct PodcastApp *app);
 
 /* ── Search ──────────────────────────────────────────────────────────────── */
 

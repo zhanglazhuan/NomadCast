@@ -1,3 +1,4 @@
+#include "../podcast_store.h"
 /**
  * @file view_download_task.c
  * @brief 下载任务页 — 统计卡片 + 表头(全选switch + 选中数) + 音频列表 + 批量操作
@@ -36,6 +37,9 @@ typedef struct DownloadTaskPageCtx_s {
     lv_obj_t** task_cbs;
     bool*     task_checked;
     int       task_count;
+    DownloadTask *page_tasks;
+    int page_cursor;
+    bool page_previous;
     lv_obj_t* sel_label;
     lv_obj_t* action_bar;
     lv_obj_t* pause_btn;
@@ -151,6 +155,7 @@ static void on_dl_page_delete(lv_event_t* e) {
     if (s_active_dl_page == ctx) s_active_dl_page = NULL;
     free(ctx->task_checked);
     free(ctx->task_cbs);
+    free(ctx->page_tasks);
     free(ctx);
 }
 
@@ -209,18 +214,10 @@ static void calc_est_time(struct PodcastApp* app, char* buf, int buf_size) {
 /* ---- 辅助: 统计各状态数量 ---- */
 static void count_statuses(struct PodcastApp* app, int* pending, int* completed,
                            int* failed) {
-    int downloading = 0;
-    *pending = 0; *completed = 0; *failed = 0;
-    for (int i = 0; i < app->model->download_task_count; i++) {
-        switch (app->model->download_tasks[i].status) {
-            case DOWNLOAD_STATUS_PENDING:     (*pending)++;     break;
-            case DOWNLOAD_STATUS_DOWNLOADING: downloading++;    break;
-            case DOWNLOAD_STATUS_COMPLETED:   (*completed)++;   break;
-            case DOWNLOAD_STATUS_FAILED:      (*failed)++;      break;
-            default: break;
-        }
-    }
-    *pending += downloading;  /* "Pending" = queued tasks not yet finished */
+    (void)app;
+    podcast_job_counts_t counts = {0};
+    podcast_store_job_counts(&counts);
+    *pending = counts.pending; *completed = counts.completed; *failed = counts.failed;
 }
 
 /* ---- 全选 / 全不选 ---- */
@@ -288,8 +285,8 @@ static void on_delete_confirm(lv_event_t* e) {
     int nk = 0, np = 0;
     for (int i = 0; i < total; i++) {
         if (!ctx->task_checked[i]) continue;
-        download_status_t s = ctx->app->model->download_tasks[i].status;
-        int id = ctx->app->model->download_tasks[i].id;
+        download_status_t s = ctx->page_tasks[i].status;
+        int id = ctx->page_tasks[i].id;
         if (s == DOWNLOAD_STATUS_PENDING || s == DOWNLOAD_STATUS_DOWNLOADING)
             purge_ids[np++] = id;
         else
@@ -476,11 +473,11 @@ static lv_obj_t* build_list_header(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
 
 static void dl_prev_page(lv_event_t *e) {
     DownloadTaskPageCtx *ctx = lv_event_get_user_data(e);
-    if (ctx && ctx->cur_page > 0) { ctx->cur_page--; build_task_list(ctx->list_container, ctx); }
+    if (ctx && ctx->cur_page > 0) { ctx->page_cursor = ctx->task_count ? ctx->page_tasks[0].id : 0; ctx->page_previous = true; ctx->cur_page--; build_task_list(ctx->list_container, ctx); }
 }
 static void dl_next_page(lv_event_t *e) {
     DownloadTaskPageCtx *ctx = lv_event_get_user_data(e);
-    if (ctx && ctx->cur_page < ctx->total_pages - 1) { ctx->cur_page++; build_task_list(ctx->list_container, ctx); }
+    if (ctx && ctx->cur_page < ctx->total_pages - 1) { ctx->page_cursor = ctx->task_count ? ctx->page_tasks[ctx->task_count-1].id : 0; ctx->page_previous = false; ctx->cur_page++; build_task_list(ctx->list_container, ctx); }
 }
 
 /* ---- 构建单个下载任务行 ---- */
@@ -604,45 +601,21 @@ static lv_obj_t* build_task_list(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     ctx->list_container = parent;
     ctx->row_visible = 0;
 
-    const DownloadTask* tasks = podcast_model_get_download_tasks(ctx->app, &ctx->task_count);
-
-    if (ctx->task_count == 0) {
-        lv_obj_t* empty = lv_label_create(parent);
-        lv_label_set_text(empty, tr(STR_NO_DOWNLOAD_TASKS));
-        lv_obj_set_style_text_color(empty, lv_color_hex(0xAAAAAA), 0);
-        /* FLOATING 脱离 list_container 的 flex，让 lv_obj_center 居中生效 */
-        lv_obj_add_flag(empty, LV_OBJ_FLAG_FLOATING);
-        lv_obj_center(empty);
-        return parent;
-    }
-
-    ctx->total_pages = (ctx->task_count + DL_PER_PAGE - 1) / DL_PER_PAGE;
+    if (!ctx->page_tasks) ctx->page_tasks = calloc(DL_PER_PAGE, sizeof(*ctx->page_tasks));
+    if (!ctx->page_tasks) return parent;
+    podcast_job_counts_t totals = {0};
+    if (!podcast_store_job_page(ctx->page_cursor, ctx->page_previous, ctx->page_tasks, &ctx->task_count, &totals)) return parent;
+    ctx->total_pages = (totals.total + DL_PER_PAGE - 1) / DL_PER_PAGE;
     if (ctx->total_pages < 1) ctx->total_pages = 1;
-    if (ctx->cur_page >= ctx->total_pages) ctx->cur_page = ctx->total_pages - 1;
-    if (ctx->cur_page < 0) ctx->cur_page = 0;
-
-    int start = ctx->cur_page * DL_PER_PAGE;
-    int end = start + DL_PER_PAGE;
-    if (end > ctx->task_count) end = ctx->task_count;
-    int visible = end - start;
-
-    /* Free old checkbox arrays. Sized by task_count (not visible): task_cbs /
-     * task_checked are indexed by the task's ARRAY index (the `index` passed to
-     * build_task_row → checkbox user_data → on_checkbox_changed / set_all_checked
-     * / on_delete_confirm), which spans the whole model array, not just the
-     * current page. */
     free(ctx->task_checked); free(ctx->task_cbs);
-    ctx->task_checked = (bool *)calloc(ctx->task_count, sizeof(bool));
-    ctx->task_cbs = (lv_obj_t **)calloc(ctx->task_count, sizeof(lv_obj_t *));
-
-    /* Newest task first: render the array in reverse so the most recently
-     * downloaded (highest id) appears at the top of the list. The checkbox
-     * `index` stays the task's real array index so selection/delete still map
-     * 1:1 to download_tasks[]. */
-    ctx->row_visible = visible;
-    for (int i = 0; i < visible; i++) {
-        int src = ctx->task_count - 1 - (start + i);
-        build_task_row(parent, &tasks[src], src, i, ctx);
+    ctx->task_checked = calloc(DL_PER_PAGE, sizeof(bool));
+    ctx->task_cbs = calloc(DL_PER_PAGE, sizeof(lv_obj_t *));
+    if (!ctx->task_checked || !ctx->task_cbs) return parent;
+    ctx->row_visible = ctx->task_count;
+    for (int i = 0; i < ctx->task_count; ++i) build_task_row(parent, &ctx->page_tasks[i], i, i, ctx);
+    if (!ctx->task_count) {
+        lv_obj_t *empty = lv_label_create(parent);
+        lv_label_set_text(empty, tr(STR_NO_DOWNLOAD_TASKS));
     }
 
     /* Update page label */
@@ -756,16 +729,6 @@ static lv_obj_t* build_download_task_page(struct PodcastApp* app, void* user_dat
     if (!ctx) { lv_obj_delete(page.screen); return NULL; }
     memset(ctx, 0, sizeof(DownloadTaskPageCtx));
     ctx->app = app;
-    int count = app->model->download_task_count;
-    if (count > 0) {
-        ctx->task_checked = calloc(count, sizeof(bool));
-        ctx->task_cbs = calloc(count, sizeof(lv_obj_t *));
-        if (!ctx->task_checked || !ctx->task_cbs) {
-            free(ctx->task_checked); free(ctx->task_cbs); free(ctx);
-            lv_obj_delete(page.screen); return NULL;
-        }
-    }
-
     /* ctx's lifetime is tied to the screen: on_dl_page_delete frees ctx and the
      * checkbox arrays exactly once when the screen is async-deleted. */
     lv_obj_add_event_cb(page.screen, on_dl_page_delete, LV_EVENT_DELETE, ctx);
@@ -802,7 +765,7 @@ static lv_obj_t* build_download_task_page(struct PodcastApp* app, void* user_dat
 
     s_active_dl_page = ctx;
 
-    printf("[INF] Download Task page built (%d tasks)\n", count);
+    printf("[INF] Download Task page built (%d tasks)\n", ctx->task_count);
     fflush(stdout);
     return page.screen;
 }

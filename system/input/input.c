@@ -99,6 +99,13 @@ static void btn_handler(void *handle, void *gpio_ptr)
 }
 
 /* The main/LVGL task owns every subscriber callback. */
+void input_discard_pending(void)
+{
+    input_event_t event;
+    unsigned budget = 16;
+    while (s_input_ctx.events && budget-- && xQueueReceive(s_input_ctx.events, &event, 0) == pdTRUE) {}
+}
+
 void input_process(void)
 {
     input_event_t event;

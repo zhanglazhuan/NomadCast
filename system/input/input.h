@@ -56,6 +56,8 @@ void input_init(input_callback_t cb, void *user_data);
 
 /** Drain queued key events on the LVGL owner task. Call from the main loop. */
 void input_process(void);
+/* Owner-thread drain without dispatch, e.g. while OTA inhibits new operations. */
+void input_discard_pending(void);
 
 /**
  * @brief Subscribe an additional callback to all key events.

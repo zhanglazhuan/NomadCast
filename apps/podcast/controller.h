@@ -17,9 +17,10 @@ struct PodcastView;
 #define RSS_MAX_STR          512
 
 /* Only the fields the proxy server actually returns (see
- * server/podcast_service/rss_parser.py). audio_type / audio_length / guid /
- * description are NOT sent — dropped here to keep per-page RAM low. */
+ * server/podcast_service/rss_parser.py). GUID is hashed from the complete JSON value before freeing the response;
+ * it is never truncated into the per-page display buffers. */
 typedef struct {
+    podcast_key_t id;
     char  title[RSS_MAX_STR];
     char  audio_url[RSS_MAX_STR];
     char  pub_date[128];
@@ -103,7 +104,7 @@ bool podcast_controller_search(struct PodcastApp *app, const char *query);
  * @param album_id  Local album ID
  * @return true if fetch initiated
  */
-bool podcast_controller_fetch_channel_episodes(struct PodcastApp *app, int album_id);
+bool podcast_controller_fetch_channel_episodes(struct PodcastApp *app, podcast_key_t album_id);
 
 /* ── Login ───────────────────────────────────────────────────────────────── */
 
@@ -124,11 +125,11 @@ local_content_state_t podcast_controller_check_local_content(struct PodcastApp *
 
 /** Delete all local audio files and metadata for a channel (SD-card clean-up).
  *  Called from the Local page after a left-swipe → confirm. */
-void podcast_controller_delete_channel_local(struct PodcastApp *app, int channel_id);
+void podcast_controller_delete_channel_local(struct PodcastApp *app, podcast_key_t channel_id);
 
 /** Delete a single downloaded episode (audio file + library metadata).
  *  Called from the Local channel's episode list after a Delete → confirm. */
-void podcast_controller_delete_episode_local(struct PodcastApp *app, int episode_id);
+void podcast_controller_delete_episode_local(struct PodcastApp *app, podcast_key_t episode_id);
 
 /* ── Player ──────────────────────────────────────────────────────────────── */
 
@@ -153,25 +154,25 @@ void podcast_controller_resume_all_downloads(struct PodcastApp *app);
 bool podcast_controller_is_download_paused(struct PodcastApp *app);
 
 /** Play a track (sets up queue starting from this track) */
-void podcast_controller_play_episode(struct PodcastApp *app, int track_id);
+void podcast_controller_play_episode(struct PodcastApp *app, podcast_key_t track_id);
 
 /** Play all tracks from an album */
-void podcast_controller_play_channel(struct PodcastApp *app, int album_id);
+void podcast_controller_play_channel(struct PodcastApp *app, podcast_key_t album_id);
 
 /** Resolve the media URI to open for an episode: the downloaded local SD file if
  *  it exists, otherwise the network/proxy stream URL. Writes "" if eid unknown. */
-void podcast_controller_media_for_episode(struct PodcastApp *app, int eid,
+void podcast_controller_media_for_episode(struct PodcastApp *app, podcast_key_t eid,
                                           char *out, int out_sz);
 
 /** True if the episode can be played directly (downloaded local file, or a
- *  remote non-M4A stream). Remote M4A requires download first — server-side
- *  transcoding is disabled. Used by the list UI to skip the player page. */
-bool podcast_controller_episode_playable(struct PodcastApp *app, int eid);
+ *  remote stream, including HTTPS M4A via the native extractor). No server
+ *  transcoding or prior SD download is required. */
+bool podcast_controller_episode_playable(struct PodcastApp *app, podcast_key_t eid);
 
 /** True if the episode's audio is already on SD as a complete M4A file. Used
  *  by the channel list to show a green "downloaded" check instead of a
  *  selectable download checkbox. */
-bool podcast_controller_is_downloaded(struct PodcastApp *app, int eid);
+bool podcast_controller_is_downloaded(struct PodcastApp *app, podcast_key_t eid);
 
 /** Toggle play/pause of the current episode (true ADF pause/resume). No-op if
  *  no episode is loaded. Call on the LVGL owner task. */
@@ -188,14 +189,14 @@ bool podcast_controller_download_episode(struct PodcastApp *app,
 /** Download with channel/episode IDs for local storage tracking */
 bool podcast_controller_download_episode_ex(struct PodcastApp *app,
     const char *url, const char *title, const char *channel_title,
-    int channel_id, int episode_id);
+    podcast_key_t channel_id, podcast_key_t episode_id);
 
 /** Download with duration + published date for accurate metadata. `pub_date`
  *  is the network feed's published date (iTunes releaseDate) — persisted so the
  *  local list can reproduce the network episode order. */
 bool podcast_controller_download_episode_ex2(struct PodcastApp *app,
     const char *url, const char *title, const char *channel_title,
-    int channel_id, int episode_id, int duration_sec, int collection_id,
+    podcast_key_t channel_id, podcast_key_t episode_id, int duration_sec, uint64_t collection_id,
     const char *pub_date);
 
 /** Poll function: called periodically from LVGL timer to check async completion */
@@ -236,7 +237,7 @@ void controller_process_download(void);
 bool g_rss_done(void);
 bool g_rss_ok(void);
 rss_feed_t *g_rss_result(void);
-int g_rss_channel_id(void);
+podcast_key_t g_rss_channel_id(void);
 void controller_rss_reparse(int offset, int limit);
 
 /* Runtime USB storage ownership transfer. Call on the LVGL thread. */

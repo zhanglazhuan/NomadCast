@@ -1,7 +1,8 @@
 /*
  * NomadCast Audio Player — thin wrapper around ESP-ADF pipeline
  *
- * Pipeline: http_stream → (aac|mp3)_decoder → i2s_stream
+ * Network M4A: HTTPS Range + MP4 extractor + AAC PCM source → volume → I2S.
+ * Other formats retain the ADF HTTP/file reader and auto-detect decoder.
  *
  * Control/getter APIs run on the main/LVGL owner task. Only the release-request
  * and memory-logging APIs may be called by workers.
@@ -27,6 +28,8 @@ bool audio_player_init(void);
 /** Attach the ES8156 codec on the shared hardware I2C bus (created by main)
  *  and apply the saved volume. Call once at boot, after shared bus initialization. */
 void audio_player_codec_init(i2c_master_bus_handle_t i2c_bus);
+/* Owner-thread boot diagnostic: codec initialization/configuration succeeded. */
+bool audio_player_codec_ready(void);
 
 /** Start headphone jack-detect monitoring (AMP_EN GPIO18 → AP_EN GPIO44).
  *  Call once at boot (audio_player_codec_init does it). Inserting a headphone
@@ -51,16 +54,18 @@ void audio_player_process(void);
 /** Start streaming from URL. Non-blocking — runs in a FreeRTOS task. */
 bool audio_player_play(const char *url);
 
-/** Stop playback and free pipeline resources. */
+/** Stop playback and free pipeline resources after worker acknowledgement.
+ *  A pending M4A HTTPS call can delay this until its network timeout. */
 void audio_player_stop(void);
 
 /** Pause / resume current playback. */
 void audio_player_pause(bool pause);
 
 /** Seek the currently-playing source to an absolute position (seconds).
+ *  Remote M4A uses extractor time seek + HTTP Range, preserving signed URLs.
  *  Local files resolve the target to a compressed byte offset (side-car index
- *  for remuxed ADTS, else a linear estimate) and rebuild-seek; network streams
- *  seek by server-side time via a `start=` query param.  No-op (false) for
+ *  for remuxed ADTS, else a linear estimate) and rebuild-seek. Other network
+ *  streams retain the legacy `start=` query behavior. No-op (false) for
  *  local MP4/M4A (no byte-seek) or unknown duration.
  *  `duration_hint` (seconds, 0 = unknown) is used for the linear estimate when
  *  the decoder has not yet reported a duration (ADTS carries none in-band). */

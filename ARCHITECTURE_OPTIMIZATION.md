@@ -2,6 +2,60 @@
 
 本次调整优先处理跨任务所有权、异步退出、事件可靠性和下载恢复。主固件的实际服务目录为 `system/`，板级目录为 `boards/`；PROGRAM.md 前半部分的目录和功能状态是早期设计背景。本记录说明当前实现及其工程边界。
 
+## OTA 生命周期、验收与恢复（2026-12-05）
+
+- `system/ota` 是所有检查和安装入口的唯一拥有者。检查期间保留独占状态；HTTP 事件只收集数据，调用层在 HTTP cleanup 后解析、回调一次、释放一次。清单限 4095 字节，拒绝非 200/404 响应、字段类型错误、尾随垃圾、过长 URL/版本和缓冲区溢出。回调字符串只在调用期间有效。
+- 手动和自动安装均调用 `ota_start_install(url, expected_version)`，立即复制请求并以原子状态拒绝并发。状态依次为预留、准备、安装、待重启；失败只在 worker 返回后由主线程恢复。准备阶段必须有已知且至少 30% 的电量，USB 存储不能占用或转换中。
+- 主线程用系统层遮罩阻止新操作，丢弃升级期间按键，抑制息屏/正常关机，关闭应用并等待 stop 回调确认，停止播放和闹铃并等待资源释放，再暂停数据库、排空日志、阻止新的 SD 路径操作并等待已有句柄关闭。准备状态超过 20 秒且回调已返回时拒绝升级；同步硬件/存储调用的阻塞仍受底层超时约束，不能强制释放它们的资源。失败恢复数据库、SD 准入、日志与下载调度；不会自动恢复播放。危急电量优先取消 OTA 并继续原有有界关机流程。
+- 安装 worker 使用 `esp_https_ota_begin/get_img_desc/perform/finish`；下载进度由原子字段公布，不再通过异步全局事件回调。写入前拒绝失败镜像摘要和清单/镜像版本不一致；完成下载后、`finish` 切换启动分区前核对项目名和兼容描述符。失败时 abort；只有 SDK 完整校验与启动选择成功才公布 100%。重启由主线程执行。
+- `config/ota_contract.h` 定义硬件、分区布局、存储协议 epoch；构建还嵌入完整的预期字体头。描述符位于镜像 `0x120`，由 ESP-IDF `.rodata_custom_desc` 保证顺序。应用 OTA 只接受完全相同的协议和字体；不对共享字体或数据库执行在线迁移，旧应用仍能读取/写入新应用的数据。修改数据库语义/格式必须评估并提升协议 epoch，不能只改版本号。缺失描述符的旧包也被拒绝；这不是密码学认证。
+- `ota_init()` 在显示及业务服务启动前启动待确认固件监督，不再立即标记有效。初始化最多 120 秒；就绪后主循环心跳最长间隔 15 秒，稳定观察 30 秒后才确认，确认失败重启。字体不兼容、显示/触摸或音频 codec 未就绪、恢复日志不可用时主动回滚；LVGL tick 定时器启动失败直接复位。没有网络、没有 SD 卡本身不是验收失败。确认前禁止继续 OTA、息屏及正常关机；危急电量关机仍优先。
+- 回滚后从 bootloader 的最后无效镜像取得 ELF SHA-256，写入系统 `nvs` 的 `ota_recovery/failed_v1`，最近四个失败构建被隔离；用户设置恢复出厂不会清除此记录。记录写入/commit 失败则禁止继续 OTA。摘要被隔离的包在下载描述符后、写 Flash 前拒绝，防止自动升级循环；修复包应使用新的构建摘要。无效镜像被覆盖后仍从 NVS 保留隔离结果。
+
+部署边界：回退目标也必须包含这一恢复协议才能执行隔离与健康验收；首次引入时，建议用完整烧录统一出厂固件和字体。现有 `factory + ota_0` 单 OTA 槽布局未在本轮迁移，运行在 `ota_0` 时继续升级会安全失败；量产仍需单独改为双 OTA 槽并完整烧录。HTTP、固件签名、Secure Boot 和独立救援镜像也未在本轮启用，不能据此宣称已满足量产安全。尚未进行真实硬件随机断电验收。
+
+回归：`python tests/ota/test_ota.py` 编译真实 OTA 实现、使用真实 cJSON 并注入 HTTP、NVS、任务、下载和首启故障；`python tests/ota/test_runtime.py` 编译真实主线程准备/恢复函数，覆盖应用、音频和闹铃退出确认及 SD 句柄排空。还需上板验证弱网取消延迟、30 秒观察期间崩溃/挂起、回滚与连续断电。
+
+## Podcast SQLite 存储（2026-12-05）
+
+未上市阶段直接替换自制 JSON 文件数据库，不读取或迁移旧索引和旧音频。正式业务数据位于 `/sdcard/.nomadcast/sqlite-v1/catalog.sqlite`；旧目录没有自动删除。稳定身份不依赖榜单排名、搜索偏移或翻页位置：`Channel.id = apple-<uint64>`，Apple provider ID 以十进制 TEXT 精确保留；`Episode.id = ep-<SHA256>`，输入为带域分隔的频道 key 与完整 GUID，无 GUID 则用 enclosure URL。没有标题匹配和旧身份别名迁移。UI 卡片、导航与当前频道拥有独立 key/数据快照。
+
+```text
+.nomadcast/sqlite-v1/
+  catalog.sqlite                 # 业务表、索引、事务、持久计数
+  catalog.sqlite-journal         # SQLite PERSIST 回滚日志
+  audio/<channel>/<前2位>/<episode>.<job-id>.aac
+                                 # 独立音频，以及 .commit / .idx
+  cache/                         # 可丢弃、可重建的网络 JSON / 封面
+```
+
+`system/sqlite` 固定官方 SQLite 3.54.1 原始 amalgamation；`system/media_db` 提供一个连接、一个所有者任务。业务表包含 channels、episodes、jobs、assets、progress、playlists、playlist_items、player_state、audio_resume、audio_sessions、statistics 和 cleanup/cleanup_channels。采用 4 KiB 页、128 KiB 页缓存、PERSIST journal、synchronous=FULL、foreign_keys=ON，禁用 WAL/mmap/磁盘临时表。SQLite 分配总预算 1.5 MiB PSRAM，所有者栈 16 KiB，入站队列 8；这些不是整个应用的内存上限。
+
+自定义 SD VFS 经过 newlib 读写与 USB guard，处理短读、短写、ENOSPC 和 fsync 错误，不宣称硬件扇区原子写。THREADSAFE=0 依赖仅所有者调用 SQLite，禁止其他连接或桌面进程同时写这张卡。数据库上限 1 GiB，磁盘满或预算耗尽返回失败，不清空历史。现有空文件、损坏文件或 application_id/user_version 不匹配时拒绝打开，不用空库覆盖。
+
+本地频道、曲目、下载和最近播放每页 20 条；曲目支持六种排序的双向 keyset 分页，下载按 ID、最近播放按单调序号翻页，不按行号拆物理文件，也不因删除搬移其他记录。频道列表按少量频道使用 OFFSET；频道资产计数、任务状态计数、最近播放计数由同一事务内的触发器维护。播放历史与任务终态没有 30/512 条或 TTL 截断；32 条限制只针对活跃/未确认任务。当前播放队列是单独的 512 项工作集，超限拒绝，不是历史记录容量。
+
+真实累计时长来自音频输出运行状态下的单调时钟增量，与拖动到第几秒分离。会话 token + checkpoint 实现幂等累加，同一事务更新会话与总时长；15 秒、暂停、停止时检查点，字节续播和曲目进度也限频保存。它不是 PCM 样本级精确计量，需实机观察缓冲中断时的误差；突然断电可能丢失尚未提交的最近检查点。最近播放保留文件标题快照，文件删除不删除历史。
+
+下载完成先同步音频及 `.commit`，再在一个 SQL 事务中更新任务终态并发布资产。取消、删除曲目、重下替换、频道 epoch、资产 version 与回收队列共同防止旧任务复活。频道删除只切换 epoch 和计数、登记回收频道；冷资产在空闲时每批最多 8 条增量处理，控制器目前每次请求 2 条。SQLite 空闲页可复用，不自动运行完整 VACUUM；数据库和外部音频不具备跨介质事务，因此始终先提交元数据意图再幂等清理文件。
+
+USB 出让先暂停下载、停止音频、排空并关闭数据库，再封锁文件入口/交出 SD。恢复挂载后，下载保持 parked，重新加载任务、频道和播放队列，并清除旧卡的未落盘工作快照，然后恢复。SQLite 请求目前是同步等待所有者完成；事务不在 UI 线程执行，但慢卡 fsync 仍会延迟调用者，需要实测 UI 延迟。不能把“有工作线程”当作全异步 UI。
+
+主机回归已覆盖 100 频道 / 10 万资产 / 10 万最近播放、600 条失败任务、32 活跃任务上限、六种双向排序、精确 uint64、删除版本隔离、播放累计幂等、ENOSPC/fsync 故障以及真实回滚日志的进程中断恢复。此证据不等同于 3–5 年真卡寿命、随机断电、SD 固件缓存、性能或堆碎片验收。HTML 当前实现全景见 `docs/podcast-storage-review.html`；该目录按仓库策略忽略。
+
+## HTTPS M4A 在线播放（2026-12-05）
+
+已将 `debug/t_m4a` 的 HTTPS Range、自定义 extractor 输入回调、AAC/HE-AAC 解码流程移入正式 `system/audio_player`。依赖固定 `esp_extractor 1.0.7`，AAC 解码复用仓库 `esp_audio_codec`。调试工程保留独立构建；正式工程不复制其 WiFi、I2C、ES8156 或 I2S 初始化。
+
+- HTTP(S) 路径后缀 `.m4a/.m4b/.mp4`（忽略查询参数及 fragment、后缀大小写）走 `m4a_stream` PCM 源，再进入原有软件音量和 I2S；普通 MP3/AAC/HLS、本地 SD 文件仍走原 ADF 链路。无扩展名且没有其他类型信息的 URL 仍由原自动检测路径处理。
+- ADF 的 open 回调立即返回，HTTPS、容器解析和解码在源任务的 process 中执行。解封装池 64 KiB、PCM 初始 16 KiB/最多 64 KiB、输出环 32 KiB、PSRAM 任务栈 12 KiB；这些不是总内存上限，MP4 索引与 TLS 另占内存。当前仍沿用测试工程的完整索引，未启用动态索引。
+- 客户端使用证书包校验和 identity 编码。非零定位必须获得匹配的 206/Content-Range；不支持 Range 时拒绝错位读取，不通过下载整文件模拟 seek。尾部 moov 可通过 Range 读取索引再回到媒体区；重定向、长度变化、截断及超过 uint32 大小的资源会失败。与原型一样，尚无跨请求 ETag 一致性验证或自动弱网重连续播。
+- 依实际首帧判断 ADTS/raw AAC，开启 AAC+；以解码器的真实 PCM 格式报告音频信息，等待主任务确认 I2S 时钟后才交付 PCM。这样不会把 HE-AAC 的输出误按容器采样率送到旧时钟。
+- 暂停只暂停 I2S，保留解封装/解码状态；拖动、被释放后的续播使用 extractor 时间定位与 Range，不向签名 CDN URL 拼接 start 参数。停止时主任务只发取消请求，HTTP/extractor/AAC 均由工作线程关闭；等待退出确认后才释放上下文，不在网络调用中途强行删任务。同步停止仍可能等待配置为 5 秒的网络调用超时，DNS/TLS 栈可能带来额外延迟。
+- 播客页单曲与多选播放均取消“远程 M4A 必须下载”的拦截，优先完整本地资产，否则直连远端。无 SD 时允许仅 RAM 的当前队列；不会将持久化失败误当作成功，无卡播放的队列/历史不承诺重启保留。插卡/USB 恢复仍按已存在的存储重载协议处理。
+
+已通过正式 HTTP 源的短读、Range/EOF、错误 Range、资源长度变化、截断、404、重定向与取消测试，以及正式 PCM 源的异步 open、时间 seek、格式确认、部分输出、扩容、EOS、故障清理与所有权测试。主机 codec/extractor 测试使用桩，仅验证适配器控制流程，不替代真实 AAC 译码或听测。固件完整构建通过；本轮未刷机，需在正式 UI 中复测真实 HTTPS 前/尾 moov、暂停/拖动/切歌、弱网、耳机切换及并发下载。
+
 ## 执行上下文与生命周期
 
 - 主任务是 LVGL、按键业务回调、WiFi 操作状态机和音频管线控制的执行者。按键库回调仅提交有界输入事件；耳机 ISR 仅提交引脚变化，主循环执行消抖与输出切换，不再单独创建耳机检测任务。
@@ -20,15 +74,9 @@
 
 ## 下载、持久化与文件完整性
 
-`download_tasks[]` 仍是运行时唯一任务列表，没有另建工作队列或完成 ID 队列。工作线程在模型锁内认领最小 ID 的 PENDING 任务，完成后在任务内标记待入库，主任务分批处理入库和 UI 通知。取消先提交删除记录，失败时保留可重试的任务；工作线程认领后不会覆盖已经发出的取消信号。
+`download_tasks[]` 只包含最多 32 个活跃/未确认任务。工作线程在模型锁内取得短快照，释放模型锁后才进行 SQL 或文件 I/O；任务适配器使用单独事务锁协调 RAM 更新。状态提交失败保留 dirty 并限量重试，终态只有持久化成功后才能从活跃数组移除。重启仅加载活跃任务，DOWNLOADING 恢复为 PENDING；历史失败只按用户操作有界重试。
 
-每个 ID 有两个交替检查点：`%08d.json` 和 `%08d.json.bak`，包含序号与 CRC。写入非最新有效槽，并检查 fflush/fsync/fclose；加载选择最新有效记录，可回退到另一槽。删除通过较新序号的 tombstone 提交，再移除 RAM 项。读取兼容旧版平铺 JSON；不再依据 `.next_id` 覆盖旧 ID，也不按 TTL 自动删除历史。损坏记录的 ID 仍保留。活跃记录上限为 512，超限返回错误；损坏文件和 tombstone 保留用于恢复，目录空间不会自动回收。
-
-持久化有单独的事务锁；模型锁仅保护短快照和数组更新，不覆盖 SD I/O。写入失败保留 dirty 标记，工作线程有界重试。URL/路径超出模型字段容量时拒绝创建，避免静默截断。暂时无法加载目录或内存不足时，不用部分结果覆盖已有内存任务列表。
-
-音频输出在改写前同步 `.commit` 不完整标记，输出同步完成后再提交最终长度。新文件通过标记和长度判断是否完成；恢复与本地列表均拒绝明确未完成的文件。旧文件仍使用格式探测兼容；没有旧版完成标记时，不能证明一个恰好在完整音频帧边界截断的文件已经下载完毕。
-
-工程边界：双槽和完成标记提供可检测、可回退的应用层检查点；它们不能承诺消费级 SD 卡控制器缓存和 FAT 元数据在任意断电下都可靠。需要真实 SD 卡的随机断电验证。完成标记核对长度，不做整个音频内容的 CRC 校验。
+音频 `.commit` 核对最终长度，未完成或缺少标记的下载资产不能发布。它不做整份音频内容 CRC，也不能让消费级 SD 控制器缓存和 FAT 元数据在任意断电下可靠。普通音频服务的手动文件播放与下载库完整性是不同入口。
 
 ## 内存、日志与构建
 
@@ -43,7 +91,14 @@
 主机回归脚本：
 
 ```powershell
+python tests/audio_player/test_m4a_http_source.py
+python tests/audio_player/test_m4a_stream.py
+python tests/podcast/test_sqlite_store.py
+python tests/podcast/test_sqlite_recovery.py
 python tests/podcast/test_storage_recovery.py
+python tests/podcast/test_stable_identity.py
+# 在具备 server/requirements.txt 依赖的 Python 环境运行：
+python tests/podcast/test_server_identity.py
 python tests/runtime/test_owner_services.py
 python tests/usb_storage/test_sd_access_guard.py
 python tests/battery_monitor/test_battery.py

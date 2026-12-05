@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <inttypes.h>
 
 #include "backend.h"
 #include "i_http_client.h"
@@ -59,16 +60,6 @@ static int js_int(cJSON *obj, const char *key, int def)
     if (item->type == cJSON_Number) return (int)item->valuedouble;
     if (item->type == cJSON_String && item->valuestring) return atoi(item->valuestring);
     return def;
-}
-
-static void json_str_buf(char *dst, int max, const char *s) {
-    int pos = strlen(dst); int remain = max - pos;
-    pos += snprintf(dst + pos, remain, "\"");
-    for (; *s && pos < max - 2; s++) {
-        if (*s == '"' || *s == '\\') dst[pos++] = '\\';
-        dst[pos++] = *s;
-    }
-    pos += snprintf(dst + pos, max - pos, "\"");
 }
 
 static int snprintf_safe(char *buf, int sz, const char *fmt, ...)
@@ -169,20 +160,27 @@ int backend_fetch_chart(bk_channel_t **out_channels, const char *country, int li
 
         BK_LOGI("alloc %d channels, struct size=%u, total=%u\n",
                  count, (unsigned)sizeof(bk_channel_t), (unsigned)(count * sizeof(bk_channel_t)));
+#ifdef ESP_PLATFORM
         BK_LOGI("free heap: internal=%u PSRAM=%u\n",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         bk_channel_t *albums = (bk_channel_t *)heap_caps_calloc(count, sizeof(bk_channel_t), MALLOC_CAP_SPIRAM);
+#else
+        bk_channel_t *albums = calloc((size_t)count, sizeof(*albums));
+#endif
         if (!albums) {
             BK_LOGE("calloc failed!\n");
             cJSON_Delete(root);
             http_free_response_body(body);
             return 0;
         }
+        int valid_count = 0;
         for (int i = 0; i < count; i++) {
             cJSON *item = cJSON_GetArrayItem(results, i);
-            bk_channel_t *a = &albums[i];
-            a->collection_id = js_int(item, "id", 0);
+            uint64_t collection_id = podcast_json_u64(item, "id");
+            if (!collection_id) continue;
+            bk_channel_t *a = &albums[valid_count++];
+            a->collection_id = collection_id;
             js_str(item, "name", a->title, BK_MAX_TITLE);
             js_str(item, "artistName", a->artist, BK_MAX_ARTIST);
             js_str(item, "artworkUrl100", a->artwork_url, BK_MAX_URL);
@@ -203,7 +201,7 @@ int backend_fetch_chart(bk_channel_t **out_channels, const char *country, int li
         *out_channels = albums;
         cJSON_Delete(root);
         http_free_response_body(body);
-        return count;
+        return valid_count;
     }
 
     return 0;  /* both attempts exhausted */
@@ -229,190 +227,104 @@ int backend_search_podcasts_sync(bk_channel_t **out_channels, const char *keywor
     char *body = http_get_sync(url, &status, &body_len);
     if (!body || status != 200) { if (body) http_free_response_body(body); return 0; }
 
-    /* Use simple string scanning to extract feedUrl (avoids cJSON bugs) */
-    int count = 0;
-    bk_channel_t *albums = NULL;
-    int cap = 10;
-    albums = (bk_channel_t *)calloc(cap, sizeof(bk_channel_t));
-
-    const char *p = body;
-    const char *end = body + body_len;
-    while (p < end && count < cap) {
-        /* Find "feedUrl":" */
-        const char *f = strstr(p, "\"feedUrl\":\"");
-        if (!f) break;
-
-        /* Extract URL value */
-        const char *vs = f + 11; /* past "feedUrl":" */
-        const char *ve = vs;
-        while (ve < end && *ve != '"') ve++;
-
-        int ulen = (int)(ve - vs);
-        if (ulen > 0 && ulen < BK_MAX_URL) {
-            memcpy(albums[count].feed_url, vs, ulen);
-            albums[count].feed_url[ulen] = '\0';
-            count++;
-        }
-        p = ve + 1;
-    }
-
-    /* Also extract collectionName for the first result (for logging) */
-    {
-        const char *cn = strstr(body, "\"collectionName\":\"");
-        if (cn) {
-            const char *vs = cn + 18;
-            const char *ve = vs;
-            while (ve < end && *ve != '"') ve++;
-            int nlen = (int)(ve - vs);
-            if (nlen > 0 && nlen < BK_MAX_TITLE && count > 0) {
-                memcpy(albums[0].title, vs, nlen);
-                albums[0].title[nlen] = '\0';
-            }
-        }
-    }
-
-    *out_channels = albums;
+    cJSON *root = cJSON_ParseWithLength(body, (size_t)body_len);
     http_free_response_body(body);
-    BK_LOGW("[BACKEND] search '%s': %d results\n", keyword, count);
+    cJSON *results = root ? cJSON_GetObjectItemCaseSensitive(root, "results") : NULL;
+    int capacity = cJSON_IsArray(results) ? cJSON_GetArraySize(results) : 0;
+    if (capacity > limit) capacity = limit;
+    bk_channel_t *albums = capacity > 0 ? calloc((size_t)capacity, sizeof(*albums)) : NULL;
+    if (!albums) { cJSON_Delete(root); return 0; }
+    int count = 0;
+    for (int i = 0; i < capacity; ++i) {
+        cJSON *item = cJSON_GetArrayItem(results, i);
+        uint64_t collection_id = podcast_json_u64(item, "collectionId");
+        if (!collection_id) continue; /* no position-based substitute */
+        bk_channel_t *channel = &albums[count++];
+        channel->collection_id = collection_id;
+        js_str(item, "collectionName", channel->title, sizeof(channel->title));
+        js_str(item, "artistName", channel->artist, sizeof(channel->artist));
+        js_str(item, "feedUrl", channel->feed_url, sizeof(channel->feed_url));
+        js_str(item, "artworkUrl600", channel->artwork_url, sizeof(channel->artwork_url));
+        js_str(item, "primaryGenreName", channel->genre, sizeof(channel->genre));
+        js_str(item, "releaseDate", channel->release_date, sizeof(channel->release_date));
+        channel->episode_count = js_int(item, "trackCount", 0);
+    }
+    cJSON_Delete(root);
+    *out_channels = albums;
     return count;
 }
 
 /* ── Batch Lookup (adds trackCount to chart data) ──────────────────────── */
 
-int backend_lookup_batch_sync(const int *ids, int count, const char *country,
+int backend_lookup_batch_sync(const uint64_t *ids, int count, const char *country,
                                bk_channel_t **out_channels)
 {
     *out_channels = NULL;
     if (!ids || count <= 0 || count > 50) return 0;
-
-    /* Build ID list string */
-    char id_str[2048] = "";
-    int pos = 0;
-    for (int i = 0; i < count && pos < (int)sizeof(id_str) - 16; i++) {
-        if (i > 0) pos += snprintf(id_str + pos, sizeof(id_str) - pos, ",");
-        pos += snprintf(id_str + pos, sizeof(id_str) - pos, "%d", ids[i]);
-    }
-
-    char url[2560];
-    snprintf_safe(url, sizeof(url), "%s?id=%s&country=%s",
-             ITUNES_LOOKUP_URL, id_str, country ? country : "cn");
-
-    /* Check per-ID KV cache first, collect what we have */
-    int body_len = 0;
-    char *body = NULL;
+    /* Assemble cached objects structurally: no estimated buffer sizes, JSON
+     * string splicing or implicit ID conversion through a double. */
+    cJSON *root = cJSON_CreateObject();
+    cJSON *results = root ? cJSON_AddArrayToObject(root, "results") : NULL;
+    if (!results) { cJSON_Delete(root); return 0; }
     bool all_cached = true;
-    for (int i = 0; i < count && all_cached; i++) {
-        int ilen;
-        char *item = cache_load_lookup_item(ids[i], &ilen);
-        if (!item) all_cached = false;
-        if (item) free(item);
+    for (int i = 0; i < count; ++i) {
+        int length;
+        char *text = cache_load_lookup_item(ids[i], &length);
+        cJSON *item = text ? cJSON_ParseWithLength(text, (size_t)length) : NULL;
+        free(text);
+        if (!item || !cJSON_AddItemToArray(results, item)) {
+            cJSON_Delete(item); all_cached = false; break;
+        }
     }
-
     if (!all_cached) {
-        /* Fetch from network */
-        int status;
-        body = http_get_sync(url, &status, &body_len);
-        if (!body || status != 200) { if (body) http_free_response_body(body); return 0; }
-        /* Save each item to KV cache */
-        /* Parse response to save individual items */
-    } else {
-        BK_LOGI("[BACKEND] lookup all cached (%d IDs)\n", count);
-        /* Assemble body from KV cache — for simplicity, just return cached items as parsed array */
+        cJSON_Delete(root);
+        struct { char ids[1100]; char url[1280]; } *request = calloc(1, sizeof(*request));
+        if (!request) return 0;
+        int pos = 0;
+        for (int i = 0; i < count; ++i)
+            pos += snprintf(request->ids + pos, sizeof(request->ids) - (size_t)pos,
+                            "%s%" PRIu64, i ? "," : "", ids[i]);
+        int written = snprintf(request->url, sizeof(request->url), "%s?id=%s&country=%s",
+                               ITUNES_LOOKUP_URL, request->ids, country ? country : "cn");
+        if (written < 0 || written >= (int)sizeof(request->url)) { free(request); return 0; }
+        int status, length;
+        char *body = http_get_sync(request->url, &status, &length);
+        free(request);
+        root = body && status == 200 ? cJSON_ParseWithLength(body, (size_t)length) : NULL;
+        if (body) http_free_response_body(body);
+        if (!root) return 0;
+        results = cJSON_GetObjectItemCaseSensitive(root, "results");
     }
-
-    /* Fallback: if body is NULL but all_cached, we build from KV items.
-     * For now, always go through the normal parse path by constructing the lookup response. */
-    if (!body) {
-        /* Build pseudo lookup JSON from KV cache */
-        int est = count * 1500; /* ~1.5KB per item */
-        body = (char *)malloc(est + 1);
-        if (body) {
-            int pos = snprintf(body, est, "{\"results\":[");
-            for (int i = 0; i < count; i++) {
-                int ilen;
-                char *item = cache_load_lookup_item(ids[i], &ilen);
-                if (item) {
-                    if (i > 0) pos += snprintf(body + pos, est - pos, ",");
-                    memcpy(body + pos, item, ilen); pos += ilen;
-                    free(item);
-                }
-            }
-            pos += snprintf(body + pos, est - pos, "]}");
-            body_len = pos;
+    int n = cJSON_IsArray(results) ? cJSON_GetArraySize(results) : 0;
+    if (n <= 0 || n > 50) { cJSON_Delete(root); return 0; }
+    bk_channel_t *albums = calloc((size_t)n, sizeof(*albums));
+    if (!albums) { cJSON_Delete(root); return 0; }
+    int used = 0;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, results) {
+        uint64_t cid = podcast_json_u64(item, "collectionId");
+        bool requested = false;
+        for (int i = 0; i < count; ++i) if (ids[i] == cid) requested = true;
+        if (!cid || !requested) continue;
+        bk_channel_t *a = &albums[used++];
+        a->collection_id = cid;
+        js_str((cJSON *)item, "collectionName", a->title, BK_MAX_TITLE);
+        js_str((cJSON *)item, "artistName", a->artist, BK_MAX_ARTIST);
+        js_str((cJSON *)item, "feedUrl", a->feed_url, BK_MAX_URL);
+        js_str((cJSON *)item, "artworkUrl600", a->artwork_url, BK_MAX_URL);
+        if (!a->artwork_url[0]) js_str((cJSON *)item, "artworkUrl100", a->artwork_url, BK_MAX_URL);
+        js_str((cJSON *)item, "primaryGenreName", a->genre, sizeof(a->genre));
+        a->episode_count = js_int((cJSON *)item, "trackCount", 0);
+        js_str((cJSON *)item, "releaseDate", a->release_date, sizeof(a->release_date));
+        if (!all_cached) {
+            char *text = cJSON_PrintUnformatted(item);
+            if (text) { cache_save_lookup_item(cid, text, (int)strlen(text)); free(text); }
         }
     }
-
-    /* Compact JSON (strip whitespace outside strings) */
-    char *compact = (char *)malloc(body_len + 1);
-    int clen = 0;
-    if (compact) {
-        bool in_str = false;
-        for (int i = 0; i < body_len; i++) {
-            char c = body[i];
-            if (in_str) {
-                compact[clen++] = c;
-                if (c == '\\' && i + 1 < body_len) compact[clen++] = body[++i];
-                else if (c == '"') in_str = false;
-            } else if (c == '"') {
-                compact[clen++] = c; in_str = true;
-            } else if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
-                compact[clen++] = c;
-            }
-        }
-        compact[clen] = '\0';
-    }
-    http_free_response_body(body);
-
-    cJSON *root = compact ? cJSON_Parse(compact) : NULL;
-    if (compact) free(compact);
-    if (!root) return 0;
-
-    cJSON *results = cJSON_GetObjectItem(root, "results");
-    int n = results ? cJSON_GetArraySize(results) : 0;
-
-    bk_channel_t *albums = NULL;
-    if (n > 0) {
-        albums = (bk_channel_t *)calloc(n, sizeof(bk_channel_t));
-        for (int i = 0; i < n; i++) {
-            cJSON *item = cJSON_GetArrayItem(results, i);
-            bk_channel_t *a = &albums[i];
-            a->collection_id = js_int(item, "collectionId", 0);
-            js_str(item, "collectionName", a->title, BK_MAX_TITLE);
-            js_str(item, "artistName", a->artist, BK_MAX_ARTIST);
-            js_str(item, "feedUrl", a->feed_url, BK_MAX_URL);
-            js_str(item, "artworkUrl600", a->artwork_url, BK_MAX_URL);
-            if (a->artwork_url[0] == '\0')
-                js_str(item, "artworkUrl100", a->artwork_url, BK_MAX_URL);
-            a->episode_count = js_int(item, "trackCount", 0);
-            js_str(item, "releaseDate", a->release_date, sizeof(a->release_date));
-        }
-    }
-
-    *out_channels = albums;
-
-    /* Save each item to per-ID KV cache */
-    char *item_json = (char *)malloc(4096);
-    if (item_json) {
-    for (int i = 0; i < n; i++) {
-        int pos = snprintf(item_json, 4096,
-            "{\"collectionId\":%d,\"collectionName\":", albums[i].collection_id);
-        json_str_buf(item_json + pos, 4096 - pos, albums[i].title); pos = strlen(item_json);
-        pos += snprintf(item_json + pos, 4096 - pos, ",\"artistName\":");
-        json_str_buf(item_json + pos, 4096 - pos, albums[i].artist); pos = strlen(item_json);
-        pos += snprintf(item_json + pos, 4096 - pos, ",\"feedUrl\":");
-        json_str_buf(item_json + pos, 4096 - pos, albums[i].feed_url); pos = strlen(item_json);
-        pos += snprintf(item_json + pos, 4096 - pos, ",\"artworkUrl600\":");
-        json_str_buf(item_json + pos, 4096 - pos, albums[i].artwork_url); pos = strlen(item_json);
-        pos += snprintf(item_json + pos, 4096 - pos, ",\"trackCount\":%d", albums[i].episode_count);
-        pos += snprintf(item_json + pos, 4096 - pos, ",\"releaseDate\":\"%s\"", albums[i].release_date);
-        pos += snprintf(item_json + pos, 4096 - pos, ",\"primaryGenreName\":\"%s\"}", albums[i].genre);
-        cache_save_lookup_item(albums[i].collection_id, item_json, (int)strlen(item_json));
-    }
-    free(item_json);
-    }
-
     cJSON_Delete(root);
-    return n;
+    if (!used) { free(albums); return 0; }
+    *out_channels = albums;
+    return used;
 }
 
 /* ── Stubs for old async API ──────────────────────────────────────────────── */
@@ -421,5 +333,5 @@ void backend_search_podcasts(const char *kw, const char *cc, int lim,
                               bk_search_cb_t cb, bk_error_cb_t err, void *ud) { (void)kw; (void)cc; (void)lim; (void)cb; (void)err; (void)ud; }
 void backend_get_top_podcasts(const char *cc, int lim, int gid,
                                bk_chart_cb_t cb, bk_error_cb_t err, void *ud) { (void)cc; (void)lim; (void)gid; (void)cb; (void)err; (void)ud; }
-void backend_lookup_podcasts_batch(const int *ids, int n, const char *cc,
+void backend_lookup_podcasts_batch(const uint64_t *ids, int n, const char *cc,
                                     bk_channels_cb_t cb, bk_error_cb_t err, void *ud) { (void)ids; (void)n; (void)cc; (void)cb; (void)err; (void)ud; }

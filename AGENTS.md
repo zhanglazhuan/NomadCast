@@ -7,11 +7,19 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 The historical outline below predates the full firmware. For the current ownership,
 shutdown and persistence contracts, read [ARCHITECTURE_OPTIMIZATION.md](ARCHITECTURE_OPTIMIZATION.md).
 The active build includes the full podcast UI and ADF audio, uses CST836U touch,
-and places services in `system/`. Download history has no TTL: two checksummed
-JSON slots and tombstones replace single-file updates/deletion; completion is
-retained in each task rather than an SPSC ID ring. `system/wifi/wifi_hal.c` owns
+and places services in `system/`. Durable podcast metadata now uses the single-owner
+SQLite service in `system/media_db/`, under `/sdcard/.nomadcast/sqlite-v1/`.
+There are no legacy JSON readers or migration paths. Jobs and listening history
+have no TTL; RAM holds at most 32 active jobs and bounded UI pages. `system/wifi/wifi_hal.c` owns
 WiFi; runtime UI operations use its nonblocking API. App start/stop callbacks
 return `bool`; a false stop result means workers still own resources.
+
+HTTP(S) M4A/M4B/MP4 now uses `system/audio_player/m4a_stream.c`: the tested
+HTTPS Range / esp_extractor / AAC path feeds the existing volume and I2S chain.
+Keep all network parsing on the source worker, acknowledge PCM format from the
+main owner before output, and wait for worker cleanup before freeing resources.
+Do not reintroduce the podcast UI's download-first restriction. See the current
+architecture document for seek, signed URLs, memory and cancellation limits.
 
 The large Harmony font is a separate `fonts` data partition, generated from
 `system/uilv/fonts/font_harmony.c` during the build. Normal `idf.py flash` writes
@@ -173,25 +181,33 @@ launcher_home_ui();
 
 Internal SRAM is ~333KB (dram0_0_seg). With PSRAM enabled, heap allocations use `MALLOC_CAP_SPIRAM`. BSS/data must fit in internal DRAM. The full podcast component (all subpages, controller, model) currently exceeds this — only `app.c` is compiled. Solutions: wrap large Win32 code in `#ifdef _WIN32`, use `EXT_RAM_BSS_ATTR`, or enable `CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY`.
 
-### Download Tasks: memory ↔ JSON ↔ audio file
+### Podcast persistence: SQLite metadata + independent audio
 
-A download task exists in three related places. Understand the split before touching `controller.c` / `task_store.c`:
+`system/media_db/` owns the only SQLite connection, on a dedicated FreeRTOS task.
+Callers submit synchronous callbacks; never hold the model mutex across database
+calls. `system/sqlite/sd_sqlite_vfs.c` routes all database I/O through guarded
+newlib descriptors. USB must drain and close the connection before SD handoff.
+After return, workers remain parked until the library, jobs and queue are reloaded.
 
-| Layer | Where | Role |
-|---|---|---|
-| **In-RAM** | `model->download_tasks[]` (`DownloadTask`) | Runtime source of truth — UI + worker read/write it |
-| **Persistent** | `/sdcard/.nomadcast/cache/download_tasks/%08d.json` (one file per task, id = filename) | Survives reboot; field-for-field serialization of `DownloadTask` (via `task_to_json`/`task_from_json`) — **metadata only, not audio** |
-| **Audio file** | `/sdcard/.nomadcast/downloads/<channel>/<episode>.m4a` (`DL_BASE_PATH`) | The actual downloaded audio; managed separately by `local_cache` |
+`apps/podcast/podcast_store.c` owns channels, episodes, jobs, assets, progress,
+playlists and deferred cleanup. `system/audio_player/play_history.c` owns resume
+positions, listening sessions and cumulative active listening time in the same DB.
+Use SQL transactions for multi-table changes. Jobs use AUTOINCREMENT; Apple IDs
+are exact decimal TEXT and episode identities are full SHA256 keys. Do not reintroduce
+rank/offset IDs, title-based matching, JSON slots, or whole-library RAM arrays.
 
-**Sync rules (keep both copies consistent):**
-- Create: `task_store_create` = grow `download_tasks[]` (realloc) **and** `write_task_file` (JSON), together.
-- Any state change (PENDING→DOWNLOADING→COMPLETED/FAILED, progress): call `task_store_update(app, id)` to rewrite that one JSON — this is why a power-cut status is durable, and how `dl_resume_pending` detects a mid-download task on boot and resets it to PENDING.
-- Delete/cancel: `task_store_delete` = `unlink` JSON **and** remove from `download_tasks[]`.
-- Boot: `task_store_load` scans the dir → rebuilds `download_tasks[]` (only entries within `TASK_TTL_DAYS` = 3 days); `task_store_purge_old` deletes older JSON.
+The active download array is capped at 32; terminal history stays in SQLite.
+Channel/episode/job/recent UI pages hold 20 rows. The current playing queue has
+an explicit 512-item working-set limit. Audio stays outside SQLite, in versioned
+key-based paths, with `.commit` and `.idx` sidecars. Publish a completed job and
+its asset in one transaction only after audio integrity is committed. Delete
+metadata first and persist cleanup work; reclaim files in bounded idle batches.
+Channel epochs and asset versions suppress late completion resurrection.
 
-**Download worker (`controller.c`)** drives directly off `download_tasks[]` — there is **no separate in-RAM job queue**. The worker (CPU1) scans for the smallest-id PENDING task, copies `audio_url`/`file_path` to static scratch, downloads (lock-free), sets status, and hands the finished `task_id` to the LVGL thread via a small SPSC ring (`g_dl_done_ids`) so `controller_process_download` fires `APP_EVENT_DOWNLOAD_COMPLETED` + `cache_local_add`. Cancellation: `g_dl_abort_current` + `g_dl_current_task_id` make `dl_progress_cb` return false → `http_download_to_file` aborts and unlinks the partial file. Downloads are serial (one at a time).
-
-**TTL asymmetry:** the task *list* is 3-day history (JSON purged after `TASK_TTL_DAYS`); the downloaded *audio* under `downloads/` persists independently in the local library.
+The fresh format has no compatibility readers. Existing corrupt/incompatible DBs
+must fail without deletion or implicit empty-database replacement. No history TTL
+or automatic full VACUUM is implemented. See ARCHITECTURE_OPTIMIZATION.md for
+memory budgets, sync behavior and remaining hardware acceptance requirements.
 
 ## Key Patterns
 

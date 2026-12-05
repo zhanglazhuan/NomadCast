@@ -114,6 +114,7 @@ def _build_full_feed(raw_xml: bytes, feed) -> dict:
                     break
 
         episodes.append({
+            "guid": guid,
             "title": entry.get("title", ""),
             "audio_url": audio_url,
             "published": entry.get("published", ""),

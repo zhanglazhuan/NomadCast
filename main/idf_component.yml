@@ -15,3 +15,6 @@ dependencies:
   # esp-adf-libs' CMakeLists REQUIRES nghttp (HTTP/2); the component manager
   # drops it unless it's an explicit manifest dependency.
   espressif/nghttp: '*'
+
+  # Same extractor revision validated by debug/t_m4a.
+  espressif/esp_extractor: "==1.0.7"

@@ -1,3 +1,4 @@
+#include "../playback_store.h"
 /**
  * @file view_player.c
  * @brief 播放页 — 封面 + 进度条 + 控制按钮 + 定时关机弹窗
@@ -13,7 +14,7 @@
 #include "../controller.h"
 #include "../hal.h"
 #include "../cache.h"
-#include "../local_cache.h"
+#include "../library_store.h"
 #include "lv_bottom_sheet.h"
 #include "lv_num_input.h"
 #include "lv_page.h"
@@ -31,8 +32,8 @@ typedef struct {
     lv_obj_t   *total_label;    /* right-aligned "1:05" — refreshed once the real duration is known */
     lv_obj_t   *pp_label;       /* play/pause button glyph — synced to model state */
     int         duration;
-    int         episode_id;
-    int         channel_id;
+    podcast_key_t episode_id;
+    podcast_key_t channel_id;
     int         last_saved;     /* debounce: last saved position */
     bool        dragging;       /* user is dragging the seek slider */
     lv_timer_t *pos_timer;
@@ -41,6 +42,9 @@ typedef struct {
 static void player_pos_timer_cb(lv_timer_t *timer) {
     PlayerCtx *ctx = (PlayerCtx *)lv_timer_get_user_data(timer);
     if (!ctx) return;
+
+    if(podcast_model_is_playing(&g_podcast_app)&&!hal_audio_is_playing())
+        podcast_model_set_playing(&g_podcast_app,false);
 
     /* Keep the play/pause glyph in sync with playback state, which may be
      * toggled by the physical key from another thread. */
@@ -69,10 +73,10 @@ static void player_pos_timer_cb(lv_timer_t *timer) {
         /* Option 1: write the real duration back so the episode lists stop
          * showing the wrong feed itunes:duration.  Update both the transient
          * network stores and (for a downloaded episode) the persisted bucket.
-         * (Episode flow only — raw-path has episode_id == 0.) */
-        if (ctx->episode_id > 0) {
+         * (Episode flow only — raw-path has !podcast_key_valid(episode_id).) */
+        if (podcast_key_valid(ctx->episode_id)) {
             podcast_model_update_episode_duration(&g_podcast_app, ctx->episode_id, real_dur);
-            cache_local_update_duration(&g_podcast_app, ctx->episode_id, real_dur);
+            library_update_duration(&g_podcast_app, ctx->episode_id, real_dur);
         }
     }
 
@@ -93,10 +97,10 @@ static void player_pos_timer_cb(lv_timer_t *timer) {
 
     /* Periodic save: every 5 seconds (episode flow only — raw-path resume
      * position is tracked separately by the audio_player play_history). */
-    if (ctx->episode_id > 0 &&
-        pos > 0 && (pos - ctx->last_saved >= 5 || pos < ctx->last_saved)) {
+    if (podcast_key_valid(ctx->episode_id) &&
+        pos > 0 && (pos - ctx->last_saved >= 15 || pos < ctx->last_saved)) {
         ctx->last_saved = pos;
-        cache_playback_set_position(ctx->episode_id, ctx->channel_id,
+        playback_set_position(ctx->episode_id, ctx->channel_id,
                                     pos, ctx->duration);
     }
 }
@@ -105,10 +109,10 @@ static void player_ctx_cleanup(lv_event_t *e) {
     PlayerCtx *ctx = (PlayerCtx *)lv_event_get_user_data(e);
     if (!ctx) return;
     /* Final save on page close */
-    if (ctx->episode_id > 0) {
+    if (podcast_key_valid(ctx->episode_id)) {
         int pos = hal_audio_get_position_sec();
         if (pos > 0)
-            cache_playback_set_position(ctx->episode_id, ctx->channel_id,
+            playback_set_position(ctx->episode_id, ctx->channel_id,
                                         pos, ctx->duration);
     }
     if (ctx->pos_timer) { lv_timer_del(ctx->pos_timer); ctx->pos_timer = NULL; }
@@ -222,7 +226,7 @@ static void on_playlist(lv_event_t* e);
 /* ── 移除选中 ── */
 static void playlist_on_remove(lv_event_t* e) {
     PlaylistCtx* ctx = lv_event_get_user_data(e);
-    int* old_q = g_podcast_app.model->queue;
+    podcast_key_t* old_q = g_podcast_app.model->queue;
     int  old_n = g_podcast_app.model->queue_count;
     int  old_idx = g_podcast_app.model->queue_index;
 
@@ -232,9 +236,10 @@ static void playlist_on_remove(lv_event_t* e) {
         if (!ctx->track_checked[i]) keep_n++;
     }
     if (keep_n == 0) {
-        podcast_model_set_queue(&g_podcast_app, NULL, 0);
+        if (!podcast_model_set_queue(&g_podcast_app, NULL, 0)) return;
     } else {
-        int* new_q = (int*)malloc(sizeof(int) * keep_n);
+        podcast_key_t* new_q = malloc(sizeof(*new_q) * keep_n);
+        if (!new_q) return;
         int wi = 0, new_qi = 0;
         for (int i = 0; i < old_n; i++) {
             if (!ctx->track_checked[i]) {
@@ -245,9 +250,9 @@ static void playlist_on_remove(lv_event_t* e) {
         }
         // 更新 queue_index: 如果当前播放项被移除，停留在下一个
         if (ctx->track_checked[old_idx]) new_qi = (new_qi < keep_n) ? new_qi : (keep_n > 0 ? keep_n - 1 : 0);
-        podcast_model_set_queue(&g_podcast_app, new_q, keep_n);
-        g_podcast_app.model->queue_index = new_qi;
+        bool saved=podcast_model_set_queue_at(&g_podcast_app,new_q,keep_n,new_qi);
         free(new_q);
+        if(!saved)return;
     }
 
     // 关闭弹窗并重新打开刷新内容
@@ -336,7 +341,7 @@ static void on_playlist(lv_event_t* e) {
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
 
     for (int i = 0; i < q_count; i++) {
-        int tid = g_podcast_app.model->queue[i];
+        podcast_key_t tid = g_podcast_app.model->queue[i];
         const Episode* t = podcast_model_get_episode_by_id(&g_podcast_app, tid);
         if (!t) continue;
 
@@ -547,11 +552,11 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     bool from_channel = (user_data != NULL);
 
     player_open_arg_t *arg = (player_open_arg_t *)user_data;
-    int  eid = 0;
+    podcast_key_t eid = PODCAST_KEY_NONE;
     bool is_raw = false;
     const char *raw_path = NULL;
     if (arg) {
-        if (arg->episode_id > 0) {
+        if (podcast_key_valid(arg->episode_id)) {
             eid = arg->episode_id;
         } else if (arg->path[0]) {
             raw_path = arg->path;
@@ -561,11 +566,10 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
 
     /* A local file path (Recently Played) is played directly — it has no episode
      * record to hand to the episode-keyed player. */
-    if (eid > 0) {
+    if (podcast_key_valid(eid)) {
         podcast_controller_play_episode(app, eid);
     } else if (is_raw) {
-        hal_audio_play_file(raw_path);          /* resumes from play_history */
-        podcast_model_set_playing(app, true);
+        podcast_model_set_playing(app,hal_audio_play_file(raw_path)); /* resumes from play_history */
     }
 
     /* Derive the display title from the raw path while it is still valid. */
@@ -584,7 +588,7 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     arg = NULL; raw_path = NULL;
 
     /* Fallback: no user_data means we're coming from tab bar — show what's playing */
-    if (eid == 0 && !is_raw) eid = podcast_model_get_current_episode_id(app);
+    if (!podcast_key_valid(eid) && !is_raw) eid = podcast_model_get_current_episode_id(app);
 
     const Episode* ep = podcast_model_get_episode_by_id(app, eid);
     const Channel* ch = ep ? podcast_model_get_channel_by_id(app, ep->channel_id) : NULL;
@@ -611,7 +615,7 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     char media[2560];
     if (!is_raw) podcast_controller_media_for_episode(app, eid, media, sizeof(media));
     if (!is_raw && strncmp(media, "/sdcard/", 8) == 0) {
-        int real = cache_local_duration_for_path(app, media);
+        int real = library_duration_for_path(app, media);
         if (real > 0) duration = real;
     }
 
@@ -692,11 +696,11 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     PlayerCtx *pctx = (PlayerCtx *)calloc(1, sizeof(PlayerCtx));
     pctx->duration  = duration;
     pctx->episode_id = eid;
-    pctx->channel_id = ep ? ep->channel_id : 0;
+    pctx->channel_id = ep ? ep->channel_id : PODCAST_KEY_NONE;
 
     /* Restore saved position if resuming (episode flow only — raw-path resume is
      * handled inside audio_player via play_history byte offset, not here). */
-    int saved_pos = (eid > 0) ? cache_playback_get_position(eid) : 0;
+    int saved_pos = (podcast_key_valid(eid)) ? playback_get_position(eid) : 0;
     if (saved_pos > 0 && saved_pos < duration) {
         /* Resume from saved position — just show it on the bar.
          * Actual audio seek would need audio_player support. */

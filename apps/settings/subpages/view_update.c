@@ -17,9 +17,6 @@
 #include "ota.h"
 #include "flash_store.h"
 #include "lang.h"
-#include "esp_system.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
 extern SettingsApp g_settings_app;
 extern const lv_font_t *g_cjk_font;
@@ -95,30 +92,9 @@ static void on_auto_update_switch(lv_event_t *e) {
 
 /* ── Firmware URL preserved across OTA check → install flow ─────────────── */
 static char s_firmware_url[512];
+static char s_firmware_version[32];
 /* ── Container holding inline update cards (created in build_update_page) ── */
 static lv_obj_t *s_cards_container = NULL;
-
-static void on_ota_progress(int percent, void *user_data)
-{
-    (void)user_data;
-    /* Runs on the esp_event loop task (sys_evt), NOT the LVGL thread — just
-     * record the value; the OTA Status page's poll timer renders it. */
-    g_ota_progress = percent;
-}
-
-static void ota_worker_task(void *arg)
-{
-    (void)arg;
-    bool ok = ota_perform(s_firmware_url, on_ota_progress, NULL);
-    if (ok) {
-        g_ota_progress = 100;
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        esp_restart();
-    } else {
-        g_ota_progress = -2;   /* signal the OTA Status page to show failure */
-    }
-    vTaskDelete(NULL);
-}
 
 static lv_bottom_sheet_t *s_ota_sheet = NULL;
 
@@ -127,12 +103,7 @@ static void on_confirm_ota(lv_event_t *e)
     (void)e;
     if (s_ota_sheet) { lv_bottom_sheet_close(s_ota_sheet); s_ota_sheet = NULL; }
 
-    g_ota_progress = -1;
-    PAGE_NAVIGATE_TO((&g_settings_app), SETTINGS_PAGE_UPDATE, SETTINGS_PAGE_OTA_STATUS, NULL);
-
-    /* Run OTA in a separate task so the LVGL thread stays free to refresh the
-     * progress bar. ota_perform() blocks until download+flash completes. */
-    xTaskCreate(ota_worker_task, "ota_work", 8192, NULL, 5, NULL);
+    if (!ota_start_install(s_firmware_url, s_firmware_version)) toast(tr(STR_UPDATE_FAILED));
 }
 
 static void on_cancel_ota(lv_event_t *e)
@@ -198,6 +169,7 @@ static void on_ota_checked(ota_check_result_t result,
 
     case OTA_CHECK_UPDATE_AVAILABLE: {
         if (firmware_url) snprintf(s_firmware_url, sizeof(s_firmware_url), "%s", firmware_url);
+        if (new_version) snprintf(s_firmware_version, sizeof(s_firmware_version), "%s", new_version);
         if (!s_cards_container || !lv_obj_is_valid(s_cards_container)) break;
 
         /* Clear any previous update cards, then show the newest one inline. */
@@ -272,6 +244,9 @@ static void on_ota_checked(ota_check_result_t result,
 
     case OTA_CHECK_ERROR_NO_FIRMWARE:
         toast(tr(STR_NO_FIRMWARE_AVAILABLE));
+        break;
+    case OTA_CHECK_ERROR_BUSY:
+        toast(tr(STR_UPDATE_FAILED));
         break;
     }
 }

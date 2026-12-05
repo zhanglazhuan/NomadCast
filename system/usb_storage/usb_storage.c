@@ -1,5 +1,6 @@
 #include "usb_storage.h"
 #include "sd_access_guard.h"
+#include "media_db.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include "nomadcast.h"
@@ -84,7 +85,7 @@ esp_err_t usb_storage_mount(void)
     slot.width = 1;
     esp_vfs_fat_mount_config_t config = {
         .format_if_mount_failed = false,
-        .max_files = 4,
+        .max_files = 12,
     };
     return esp_vfs_fat_sdmmc_mount(SD_PATH, &host, &slot, &config, &s_usb_storage_ctx.local_card);
 }
@@ -255,6 +256,7 @@ static void restore_local(void)
     }
     s_usb_storage_ctx.state = STORAGE_LOCAL;
     sd_access_guard_block(false);
+    media_db_resume();
     if (s_usb_storage_ctx.resume) s_usb_storage_ctx.resume();
 }
 
@@ -268,6 +270,13 @@ esp_err_t usb_storage_set_enabled(bool enabled)
         s_usb_storage_ctx.state = STORAGE_ENTERING;
         s_usb_storage_ctx.transition_us = esp_timer_get_time();
         if (s_usb_storage_ctx.prepare) s_usb_storage_ctx.prepare();
+        if (!media_db_suspend()) {
+            s_usb_storage_ctx.error = ESP_FAIL;
+            s_usb_storage_ctx.state = STORAGE_LOCAL;
+            media_db_resume();
+            if (s_usb_storage_ctx.resume) s_usb_storage_ctx.resume();
+            return ESP_FAIL;
+        }
         sd_access_guard_block(true);
     } else if (s_usb_storage_ctx.state != STORAGE_LOCAL) {
         s_usb_storage_ctx.state = STORAGE_LEAVING;

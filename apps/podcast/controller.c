@@ -1,3 +1,6 @@
+#include "podcast_store.h"
+#include "playback_store.h"
+#include "play_history.h"
 /**
  * @file controller.c — Podcast controller (ESP32 only)
  */
@@ -6,6 +9,7 @@
 #include <string.h>
 #include <strings.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <time.h>
 #include <sys/stat.h>
 
@@ -20,7 +24,7 @@
 #include "task_store.h"
 #include "backend.h"
 #include "cache.h"
-#include "local_cache.h"
+#include "library_store.h"
 #include "mp4_remux.h"
 #include "hal.h"
 #include "flash_store.h"
@@ -60,6 +64,7 @@ typedef struct {
     _Atomic bool      running;
     _Atomic int      speed_bps;
     _Atomic bool     active;
+    _Atomic bool     parked;
     _Atomic int      avg_bps;
     _Atomic int      cur_remaining;
     _Atomic int      bytes_per_audio_sec;
@@ -68,11 +73,12 @@ typedef struct {
     _Atomic bool     abort_current;
     _Atomic bool     yield_to_audio;
     _Atomic bool     user_paused;
+    int64_t next_index_retry_us;
 } DownloadCtx;
 
 /* ── Artwork download worker state ──────────────────────────────────── */
 typedef struct {
-    int   collection_id;
+    uint64_t collection_id;
     char  url[2048];
 } ArtworkJob;
 
@@ -91,13 +97,17 @@ typedef struct PodcastCtrlCtx {
     char       feed_url[2048];
     rss_feed_t feed_result;
     _Atomic bool feed_pending, feed_done, feed_ok;
-    int        feed_channel_id;
+    podcast_key_t feed_channel_id;
     int        feed_offset;          /* pagination offset (0-indexed) */
     int        feed_limit;           /* pagination page size */
-    int        rss_blacklist[RSS_BLACKLIST_MAX];
+    podcast_key_t rss_blacklist[RSS_BLACKLIST_MAX];
     int64_t    rss_blacklist_at[RSS_BLACKLIST_MAX];  /* esp_timer_get_time() when blacklisted */
     int        rss_blacklist_count;
     SemaphoreHandle_t rss_sem;
+    SemaphoreHandle_t rss_mutex;
+    uint32_t feed_generation;
+    uint64_t feed_collection_id;
+    char feed_country[8];
     TaskHandle_t rss_task;
     _Atomic bool rss_running;
     /* Download worker */
@@ -108,6 +118,8 @@ typedef struct PodcastCtrlCtx {
 
 static _Atomic bool s_storage_suspended;
 static bool s_downloads_were_paused;
+static bool s_storage_reload_pending;
+static int64_t s_storage_reload_retry_us;
 
 extern PodcastApp g_podcast_app;
 
@@ -179,9 +191,9 @@ static channel_category_t map_genre(const char *genre)
 
 /* ── RSS fetch bridge ────────────────────────────────────────────────── */
 
-static bool rss_is_blacklisted(PodcastCtrlCtx *ctx, int channel_id) {
+static bool rss_is_blacklisted(PodcastCtrlCtx *ctx, podcast_key_t channel_id) {
     for (int i = 0; i < ctx->rss_blacklist_count; i++) {
-        if (ctx->rss_blacklist[i] != channel_id) continue;
+        if (!podcast_key_equal(ctx->rss_blacklist[i], channel_id)) continue;
         if (esp_timer_get_time() - ctx->rss_blacklist_at[i] < RSS_BLACKLIST_TTL_US)
             return true;
         /* Cooldown expired — drop the stale entry so the next tap retries. */
@@ -193,9 +205,9 @@ static bool rss_is_blacklisted(PodcastCtrlCtx *ctx, int channel_id) {
     return false;
 }
 
-static void rss_blacklist_add(PodcastCtrlCtx *ctx, int channel_id) {
+static void rss_blacklist_add(PodcastCtrlCtx *ctx, podcast_key_t channel_id) {
     for (int i = 0; i < ctx->rss_blacklist_count; i++) {
-        if (ctx->rss_blacklist[i] == channel_id) {
+        if (podcast_key_equal(ctx->rss_blacklist[i], channel_id)) {
             ctx->rss_blacklist_at[i] = esp_timer_get_time();  /* refresh cooldown */
             return;
         }
@@ -204,7 +216,7 @@ static void rss_blacklist_add(PodcastCtrlCtx *ctx, int channel_id) {
     ctx->rss_blacklist[ctx->rss_blacklist_count]     = channel_id;
     ctx->rss_blacklist_at[ctx->rss_blacklist_count]  = esp_timer_get_time();
     ctx->rss_blacklist_count++;
-    ESP_LOGW(TAG, "Channel %d blacklisted (RSS unreachable)", channel_id);
+    ESP_LOGW(TAG, "Channel %s blacklisted (RSS unreachable)", channel_id.text);
 }
 
 bool g_rss_done(void) {
@@ -219,19 +231,21 @@ rss_feed_t *g_rss_result(void) {
     PodcastCtrlCtx *ctx = ctl_ctx(&g_podcast_app);
     return ctx ? &ctx->feed_result : NULL;
 }
-int g_rss_channel_id(void) {
+podcast_key_t g_rss_channel_id(void) {
     PodcastCtrlCtx *ctx = ctl_ctx(&g_podcast_app);
-    return ctx ? ctx->feed_channel_id : 0;
+    return ctx ? ctx->feed_channel_id : PODCAST_KEY_NONE;
 }
 
 void controller_rss_reparse(int offset, int limit) {
     PodcastCtrlCtx *ctx = ctl_ctx(&g_podcast_app);
     if (!ctx) return;
+    xSemaphoreTake(ctx->rss_mutex, portMAX_DELAY);
     ctx->feed_offset = offset;
     ctx->feed_limit  = limit;
-    ctx->feed_done   = false;
-    ctx->feed_ok     = false;
+    ctx->feed_done = false; ctx->feed_ok = false;
+    ++ctx->feed_generation;
     ctx->feed_pending = true;
+    xSemaphoreGive(ctx->rss_mutex);
     if (ctx->rss_sem) xSemaphoreGive(ctx->rss_sem);
 }
 
@@ -242,8 +256,8 @@ static void dl_worker_start(PodcastApp *app);
 static void rss_worker_task(void *arg) {
     PodcastCtrlCtx *c = (PodcastCtrlCtx *)arg;
     while (__atomic_load_n(&c->rss_running, __ATOMIC_ACQUIRE)) {
-        if (xSemaphoreTake(c->rss_sem, portMAX_DELAY) == pdTRUE && c->rss_running)
-            controller_process_rss();
+        xSemaphoreTake(c->rss_sem, pdMS_TO_TICKS(1000));
+        if (c->rss_running && c->feed_pending) controller_process_rss();
     }
     __atomic_store_n(&c->rss_task, NULL, __ATOMIC_RELEASE);
     vTaskDelete(NULL);
@@ -337,10 +351,6 @@ static void on_wifi_event(app_event_t event, const void *data)
 
 /* ── Lifecycle ────────────────────────────────────────────────────────── */
 
-static void *psram_malloc(size_t sz) {
-    return heap_caps_malloc(sz, MALLOC_CAP_SPIRAM);
-}
-
 /* Auto power-off safety gate: allow shutdown only when nothing is playing
  * (headphone and speaker share the same ADF pipeline, so one check covers both)
  * and no download is queued or in flight. Registered with sleep_monitor by
@@ -373,23 +383,16 @@ void podcast_controller_suspend_storage(void)
 
 void podcast_controller_restore_storage(void)
 {
-    PodcastCtrlCtx *ctx = ctl_ctx(&g_podcast_app);
-    if (ctx) ctx->dl.user_paused = s_downloads_were_paused;
-    s_storage_suspended = false;
-    if (ctx && ctx->dl.sem && !s_downloads_were_paused) xSemaphoreGive(ctx->dl.sem);
+    /* Keep downloads parked until their previous operation has unwound and
+     * the newly mounted card has supplied a fresh working set. */
+    playback_reset();
+    play_history_reset();
+    s_storage_reload_retry_us = 0;
+    s_storage_reload_pending = true;
 }
 
 void podcast_controller_init(struct PodcastApp *app) {
     if (!app) return;
-    /* Force cJSON to use PSRAM for all allocations.  Chart JSON is ~25KB
-     * and creates 400+ small nodes (~22KB).  Default malloc routes small
-     * allocations to internal DRAM (~50KB total) → OOM → parse fail. */
-    static cJSON_Hooks psram_hooks = {
-        .malloc_fn = (void *(*)(size_t))psram_malloc,
-        .free_fn   = free,
-    };
-    cJSON_InitHooks(&psram_hooks);
-
     app->controller = (PodcastController *)calloc(1, sizeof(PodcastController));
     if (!app->controller) { ESP_LOGE(TAG, "controller OOM"); return; }
 
@@ -399,11 +402,16 @@ void podcast_controller_init(struct PodcastApp *app) {
     ctx->dl.current_task_id = -1;
     ctx->rss_running = true;
     ctx->rss_sem = xSemaphoreCreateCounting(8, 0);
-    if (!ctx->rss_sem) { free(ctx); free(app->controller); app->controller = NULL; return; }
+    ctx->rss_mutex = xSemaphoreCreateMutex();
+    if (!ctx->rss_sem || !ctx->rss_mutex) {
+        if (ctx->rss_sem) vSemaphoreDelete(ctx->rss_sem);
+        if (ctx->rss_mutex) vSemaphoreDelete(ctx->rss_mutex);
+        free(ctx); free(app->controller); app->controller = NULL; return;
+    }
     app->controller->ctx = ctx;
 
     if (xTaskCreatePinnedToCore(rss_worker_task, "podcast_rss", 8192, ctx, 4, &ctx->rss_task, 1) != pdPASS) {
-        vSemaphoreDelete(ctx->rss_sem); free(ctx); free(app->controller); app->controller = NULL; return;
+        vSemaphoreDelete(ctx->rss_sem); vSemaphoreDelete(ctx->rss_mutex); free(ctx); free(app->controller); app->controller = NULL; return;
     }
 
     /* Artwork download worker (best-effort): fetches chart artwork to the SD
@@ -446,6 +454,7 @@ bool podcast_controller_deinit(struct PodcastApp *app) {
             __atomic_load_n(&ctx->dl.task_handle, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&ctx->art.task_handle, __ATOMIC_ACQUIRE)) return false;
         if (ctx->rss_sem) vSemaphoreDelete(ctx->rss_sem);
+        if (ctx->rss_mutex) vSemaphoreDelete(ctx->rss_mutex);
         if (ctx->dl.sem) vSemaphoreDelete(ctx->dl.sem);
         if (ctx->art.sem) vSemaphoreDelete(ctx->art.sem);
         free(ctx->art.jobs);
@@ -521,7 +530,7 @@ bool podcast_controller_fetch_chart_by_category(struct PodcastApp *app, int cat)
     for (int i = 0; i < count; i++) {
         Channel *c = &channels[i];
         bk_channel_t *b = &bk[i];
-        c->id = i + 1;
+        c->id = podcast_key_apple(b->collection_id);
         c->collection_id = b->collection_id;
         snprintf(c->title, sizeof(c->title), "%s", b->title);
         snprintf(c->artist, sizeof(c->artist), "%s", b->artist);
@@ -570,7 +579,7 @@ bool podcast_controller_search(struct PodcastApp *app, const char *q) {
     Channel *ch = (Channel *)heap_caps_calloc(n, sizeof(Channel), MALLOC_CAP_SPIRAM);
     if (!ch) { free(bk); podcast_model_clear_search_results(app); return false; }
     for (int i = 0; i < n; i++) {
-        ch[i].id = 1000 + i; ch[i].collection_id = bk[i].collection_id;
+        ch[i].id = podcast_key_apple(bk[i].collection_id); ch[i].collection_id = bk[i].collection_id;
         s_strcpy(ch[i].title, bk[i].title, sizeof(ch[i].title));
         s_strcpy(ch[i].artist, bk[i].artist, sizeof(ch[i].artist));
         s_strcpy(ch[i].feed_url, bk[i].feed_url, sizeof(ch[i].feed_url));
@@ -582,170 +591,123 @@ bool podcast_controller_search(struct PodcastApp *app, const char *q) {
 
 /* ── Channel episodes ────────────────────────────────────────────────── */
 
-bool podcast_controller_fetch_channel_episodes(struct PodcastApp *app, int cid) {
+bool podcast_controller_fetch_channel_episodes(struct PodcastApp *app, podcast_key_t cid)
+{
     PodcastCtrlCtx *ctx = ctl_ctx(app);
-    const Channel *ch = podcast_model_get_channel_by_id(app, cid);
-    if (!ctx || !ch) return false;
-
-    /* Blacklist: skip HTTP fetch for channels that previously returned 502/unreachable */
+    const Channel *channel = podcast_model_get_channel_by_id(app, cid);
+    if (!ctx || !channel) return false;
+    xSemaphoreTake(ctx->rss_mutex, portMAX_DELAY);
+    ++ctx->feed_generation;
+    ctx->feed_channel_id = cid;
+    ctx->feed_collection_id = channel->collection_id;
+    podcast_country(ctx->feed_country, sizeof(ctx->feed_country));
+    ctx->feed_done = false; ctx->feed_ok = false; ctx->feed_pending = false;
     if (rss_is_blacklisted(ctx, cid)) {
         memset(&ctx->feed_result, 0, sizeof(ctx->feed_result));
-        s_strcpy(ctx->feed_result.error, tr(STR_FEED_BLACKLISTED),
-                 sizeof(ctx->feed_result.error));
+        s_strcpy(ctx->feed_result.error, tr(STR_FEED_BLACKLISTED), sizeof(ctx->feed_result.error));
         ctx->feed_done = true;
-        ctx->feed_ok = false;
-        ctx->feed_channel_id = cid;
-        ESP_LOGI(TAG, "Channel %d blacklisted — skipping fetch", cid);
-        return true;
-    }
-
-    memset(&ctx->feed_result, 0, sizeof(ctx->feed_result));
-    ctx->feed_done = ctx->feed_ok = false;
-    ctx->feed_channel_id = cid;
-    ctx->feed_offset = 0;
-    ctx->feed_limit  = EPISODES_PER_PAGE;
-    if (ch->feed_url[0]) {
-        snprintf(ctx->feed_url, sizeof(ctx->feed_url), "%s", ch->feed_url);
     } else {
-        snprintf(ctx->feed_url, sizeof(ctx->feed_url), "SEARCH:%s", ch->title);
+        s_strcpy(ctx->feed_url, channel->feed_url, sizeof(ctx->feed_url));
+        ctx->feed_offset = 0; ctx->feed_limit = EPISODES_PER_PAGE;
+        ctx->feed_pending = true;
     }
-    ctx->feed_pending = true;
-    if (ctx->rss_sem) xSemaphoreGive(ctx->rss_sem);
+    bool pending = ctx->feed_pending;
+    xSemaphoreGive(ctx->rss_mutex);
+    if (pending && ctx->rss_sem) xSemaphoreGive(ctx->rss_sem);
     return true;
 }
 
-void controller_process_rss(void) {
+void controller_process_rss(void)
+{
     PodcastCtrlCtx *ctx = ctl_ctx(&g_podcast_app);
-    if (!ctx || !ctx->feed_pending) return;
+    if (!ctx) return;
+    /* Never look up model arrays from the network worker. The request owns all
+     * inputs and its output until a generation-checked publication. */
+    struct rss_request_work {
+        uint32_t generation;
+        podcast_key_t channel;
+        uint64_t collection;
+        int offset, limit;
+        char country[8], feed_url[2048], url[2560];
+        rss_feed_t result;
+    } *work = calloc(1, sizeof(*work));
+    if (!work) return; /* pending remains set; timed worker retry */
+    xSemaphoreTake(ctx->rss_mutex, portMAX_DELAY);
+    if (!ctx->feed_pending) { xSemaphoreGive(ctx->rss_mutex); free(work); return; }
+    work->generation = ctx->feed_generation;
+    work->channel = ctx->feed_channel_id; work->collection = ctx->feed_collection_id;
+    work->offset = ctx->feed_offset; work->limit = ctx->feed_limit;
+    memcpy(work->country, ctx->feed_country, sizeof(work->country));
+    memcpy(work->feed_url, ctx->feed_url, sizeof(work->feed_url));
     ctx->feed_pending = false;
-
-    if (strncmp(ctx->feed_url, "SEARCH:", 7) == 0) {
-        char cc[8]; podcast_country(cc, sizeof(cc));
-        bk_channel_t *r = NULL; int n = backend_search_podcasts_sync(&r, ctx->feed_url + 7, cc, 3);
-        if (r && n > 0) {
-            for (int i = 0; i < n; i++) {
-                if (r[i].feed_url[0]) {
-                    snprintf(ctx->feed_url, sizeof(ctx->feed_url), "%s", r[i].feed_url);
-                    free(r); ctx->feed_pending = true;
-                    if (ctx->rss_sem) xSemaphoreGive(ctx->rss_sem);
-                    return;
-                }
-            }
-            free(r);
-        }
-        ctx->feed_done = true; ctx->feed_ok = false;
-        rss_blacklist_add(ctx, ctx->feed_channel_id);
-        return;
+    xSemaphoreGive(ctx->rss_mutex);
+    bool ok = false;
+    if (!work->feed_url[0] && work->collection) {
+        bk_channel_t *channels = NULL;
+        int n = backend_lookup_batch_sync(&work->collection, 1, work->country, &channels);
+        for (int i = 0; i < n; ++i)
+            if (channels[i].collection_id == work->collection)
+                s_strcpy(work->feed_url, channels[i].feed_url, sizeof(work->feed_url));
+        free(channels);
     }
-
-    /*
-     * Route RSS fetch through the podcast proxy server.
-     * Server does HTTPS + XML parse → returns clean JSON.
-     * ESP32 only does one HTTP call and parses simple JSON.
-     */
-    {
-        char url[2560];
-        const Channel *ch = podcast_model_get_channel_by_id(&g_podcast_app, ctx->feed_channel_id);
-        int col_id = ch ? ch->collection_id : 0;
-
-        /* Build the query by hand so feed_url is percent-encoded.  Feed URLs can
-         * contain '&'/'?'/'#'; leaving them raw lets them split the query string,
-         * so the server parses a truncated feed_url and returns 502 — which the
-         * client would then treat as a blacklist. */
-        int w = snprintf(url, sizeof(url), "%s/api/episodes?feed_url=", PODCAST_SERVER);
-        for (const char *p = ctx->feed_url; *p && w < (int)sizeof(url) - 4; p++) {
+    if (work->feed_url[0]) {
+        int w = snprintf(work->url, sizeof(work->url), "%s/api/episodes?feed_url=", PODCAST_SERVER);
+        const char *p = work->feed_url;
+        for (; *p && w < (int)sizeof(work->url) - 4; ++p) {
             unsigned char c = (unsigned char)*p;
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
-                url[w++] = (char)c;
-            } else {
-                w += snprintf(url + w, sizeof(url) - w, "%%%02X", c);
-            }
+                (c >= '0' && c <= '9') || strchr("-_.~", c)) work->url[w++] = (char)c;
+            else w += snprintf(work->url + w, sizeof(work->url) - w, "%%%02X", c);
         }
-        snprintf(url + w, sizeof(url) - w, "&collection_id=%d&offset=%d&limit=%d",
-                 col_id, ctx->feed_offset, ctx->feed_limit);
-
-        /* The server fetches + parses the RSS feed before responding (its own
-         * feed request can take ~15 s), so give it more headroom than the
-         * 15 s default to avoid a client-side timeout turning into a blacklist. */
-        int st, len;
-        char *body = http_get_sync_timeout(url, &st, &len, 30000);
-        memset(&ctx->feed_result, 0, sizeof(ctx->feed_result));
-
-        if (!body) {
-            const char *detail = http_last_error();
-            s_strcpy(ctx->feed_result.error,
-                     detail && detail[0] ? detail : tr(STR_SERVER_UNREACHABLE),
-                     sizeof(ctx->feed_result.error));
-            ctx->feed_ok = false;
-            ctx->feed_done = true;
-            rss_blacklist_add(ctx, ctx->feed_channel_id);
-            return;
-        }
-
-        ESP_LOGI(TAG, "RSS proxy: HTTP %d, %d bytes", st, len);
-
-        /* Check for server error — response may contain {"error": "..."} */
-        if (st != 200) {
-            cJSON *root = cJSON_Parse(body);
-            if (root) {
-                cJSON *e = cJSON_GetObjectItem(root, "error");
-                s_strcpy(ctx->feed_result.error,
-                         e && e->valuestring ? e->valuestring : tr(STR_SERVER_ERROR),
-                         sizeof(ctx->feed_result.error));
-                cJSON_Delete(root);
-            } else {
-                s_strcpy(ctx->feed_result.error, tr(STR_SERVER_ERROR), sizeof(ctx->feed_result.error));
+        if (!*p && sizeof(work->url) - (size_t)w > 96) {
+            snprintf(work->url + w, sizeof(work->url) - w, "&collection_id=%" PRIu64 "&offset=%d&limit=%d",
+                     work->collection, work->offset, work->limit);
+            int status = 0, length = 0;
+            char *body = http_get_sync_timeout(work->url, &status, &length, 30000);
+            cJSON *root = body ? cJSON_Parse(body) : NULL;
+            cJSON *episodes = root ? cJSON_GetObjectItemCaseSensitive(root, "episodes") : NULL;
+            ok = status == 200 && cJSON_IsArray(episodes);
+            if (ok) {
+                int n = cJSON_GetArraySize(episodes);
+                if (n > RSS_MAX_EPISODES) n = RSS_MAX_EPISODES;
+                for (int i = 0; ok && i < n; ++i) {
+                    cJSON *item = cJSON_GetArrayItem(episodes, i);
+                    rss_episode_t *e = &work->result.episodes[i];
+                    cJSON *guid = cJSON_GetObjectItemCaseSensitive(item, "guid");
+                    cJSON *url = cJSON_GetObjectItemCaseSensitive(item, "audio_url");
+                    const char *audio = cJSON_IsString(url) ? url->valuestring : "";
+                    e->id = podcast_key_episode(work->channel, cJSON_IsString(guid) ? guid->valuestring : NULL, audio);
+                    ok = podcast_key_valid(e->id) && audio[0] && strlen(audio) < sizeof(e->audio_url);
+                    js_str(item, "title", e->title, sizeof(e->title));
+                    js_str(item, "audio_url", e->audio_url, sizeof(e->audio_url));
+                    js_str(item, "published", e->pub_date, sizeof(e->pub_date));
+                    js_str(item, "duration", e->duration, sizeof(e->duration));
+                }
+                work->result.episode_count = n;
+                cJSON *total = cJSON_GetObjectItemCaseSensitive(root, "total");
+                work->result.total_episodes = cJSON_IsNumber(total) ? total->valueint : n;
             }
-            http_free_response_body(body);
-            ctx->feed_ok = false;
-            ctx->feed_done = true;
-            rss_blacklist_add(ctx, ctx->feed_channel_id);
-            return;
-        }
-
-        /* Parse server JSON:
-         * { "title":..., "total": N, "episodes":[...] }
-         * "total" is the full RSS episode count; "episodes" may be a page. */
-        cJSON *root = cJSON_Parse(body);
-        if (root) {
-            cJSON *ttl = cJSON_GetObjectItem(root, "title");
-            ESP_LOGI(TAG, "RSS title: %s", ttl && ttl->valuestring ? ttl->valuestring : "(none)");
-            cJSON *eps = cJSON_GetObjectItem(root, "episodes");
-            int n = eps ? cJSON_GetArraySize(eps) : 0;
-            if (n > RSS_MAX_EPISODES) n = RSS_MAX_EPISODES;
-            ctx->feed_result.episode_count = n;
-            for (int i = 0; i < n; i++) {
-                cJSON *ep = cJSON_GetArrayItem(eps, i);
-                rss_episode_t *re = &ctx->feed_result.episodes[i];
-                js_str(ep, "title", re->title, sizeof(re->title));
-                js_str(ep, "audio_url", re->audio_url, sizeof(re->audio_url));
-                js_str(ep, "published", re->pub_date, sizeof(re->pub_date));
-                js_str(ep, "duration", re->duration, sizeof(re->duration));
-            }
-            ctx->feed_result.episode_count = n;
-
-            /* Use server-provided total for pagination, fall back to
-             * episode_count if the server doesn't include it. */
-            cJSON *total_json = cJSON_GetObjectItem(root, "total");
-            if (total_json && total_json->type == cJSON_Number)
-                ctx->feed_result.total_episodes = (int)total_json->valuedouble;
-            else
-                ctx->feed_result.total_episodes = n;
-
-            ctx->feed_ok = true;
+            if (!ok && root) js_str(root, "error", work->result.error, sizeof(work->result.error));
             cJSON_Delete(root);
-        } else {
-            ctx->feed_ok = false;
+            http_free_response_body(body);
         }
-        http_free_response_body(body);
+    }
+    if (!ok && !work->result.error[0])
+        s_strcpy(work->result.error, tr(STR_SERVER_ERROR), sizeof(work->result.error));
+    xSemaphoreTake(ctx->rss_mutex, portMAX_DELAY);
+    if (ctx->rss_running && work->generation == ctx->feed_generation) {
+        ctx->feed_result = work->result;
+        ctx->feed_ok = ok;
+        if (!ok) rss_blacklist_add(ctx, work->channel);
         ctx->feed_done = true;
     }
+    xSemaphoreGive(ctx->rss_mutex);
+    free(work);
 }
 
 /* ── Download worker ────────────────────────────────────────────────────── */
 
-#define DL_BASE_PATH    "/sdcard/.nomadcast/downloads"
+#define DL_BASE_PATH    PODCAST_AUDIO_DIR
 #define DL_MAX_ATTEMPTS 3
 
 /* NOTE: the download worker (CPU1) reads/writes model->download_tasks directly —
@@ -870,15 +832,6 @@ static int dl_take_next_pending(PodcastApp *app, char *url, int url_sz,
     return -1;
 }
 
-/* Completion stays in the authoritative task array until the UI indexes it. */
-static void dl_done_push(PodcastApp *app, int task_id)
-{
-    podcast_model_download_lock(app);
-    int idx = dl_find_index(app->model, task_id);
-    if (idx >= 0) app->model->download_tasks[idx].library_pending = true;
-    podcast_model_download_unlock(app);
-}
-
 static bool dl_keep_running(void *arg)
 {
     PodcastCtrlCtx *ctx = arg;
@@ -911,9 +864,11 @@ static void dl_worker_task(void *arg)
 
             /* User-requested pause — wait for resume signal */
             if (s_storage_suspended || ctx->dl.user_paused) {
+                ctx->dl.parked = true;
                 xSemaphoreTake(ctx->dl.sem, pdMS_TO_TICKS(2000));
                 continue;
             }
+            ctx->dl.parked = false;
 
             int task_id = dl_take_next_pending(app, s_url, sizeof(s_url),
                                                      s_path, sizeof(s_path));
@@ -959,11 +914,11 @@ static void dl_worker_task(void *arg)
              * (past EOF) → CDN 416 → proxy 502. Detect the finished .aac — or a
              * complete .m4a scratch whose remux never ran — up front and skip
              * the transfer instead of re-downloading the whole file. */
-            if (cache_local_file_complete(s_path)) {
+            if (library_file_complete(s_path)) {
                 ESP_LOGI(TAG, "dl: task %d already complete on disk — marking done",
                          task_id);
                 ok = true;                 /* final .aac is ready, nothing to do */
-            } else if (cache_local_file_complete(s_scratch)) {
+            } else if (library_file_complete(s_scratch)) {
                 ESP_LOGI(TAG, "dl: task %d has a complete scratch — remuxing", task_id);
                 finalize = true;           /* remux below, then mark done */
                 ok = true;
@@ -1016,10 +971,7 @@ static void dl_worker_task(void *arg)
             }
 
             if (ok) {
-                /* The remux computed the real duration from the sample table —
-                 * persist it so cache_local_add can skip its redundant full-file
-                 * probe (a whole .aac scan that ran on the UI thread and made the
-                 * download appear stuck at 100%). */
+                /* Publish the remux duration with the job and asset transaction. */
                 if (remux_dur > 0) {
                     podcast_model_download_lock(app);
                     int di = dl_find_index(app->model, task_id);
@@ -1030,8 +982,7 @@ static void dl_worker_task(void *arg)
                     remove(s_path); remove(s_scratch);
                     continue;
                 }
-                task_store_update(app, task_id);
-                dl_done_push(app, task_id);   /* hand off to CPU0 for event + cache */
+                task_store_update(app, task_id);   /* Persist completion and asset atomically. */
                 ESP_LOGI(TAG, "dl: task %d OK", task_id);
             } else if (ctx->dl.yield_to_audio) {
                 /* Paused for playback: keep PENDING (in RAM only — avoid an SD
@@ -1091,6 +1042,7 @@ void podcast_controller_resume_all_downloads(struct PodcastApp *app) {
     if (s_storage_suspended) { s_downloads_were_paused = false; return; }
     PodcastCtrlCtx *ctx = ctl_ctx(app);
     if (!ctx) return;
+    task_store_retry_failed(app);
     ctx->dl.user_paused = false;
     if (ctx->dl.sem) xSemaphoreGive(ctx->dl.sem);
     ESP_LOGI(TAG, "dl: user resumed downloads");
@@ -1105,48 +1057,15 @@ static void dl_resume_pending(PodcastApp *app)
 {
     if (s_storage_suspended) return;
     if (!app || !app->model) return;
-    PodcastModel *m = app->model;
     PodcastCtrlCtx *ctx = ctl_ctx(app);
     if (!ctx) return;
 
     /* Ensure the worker is running */
     if (!ctx->dl.running) dl_worker_start(app);
 
-    int pending = 0;
-    int reset_ids[64]; int reset_count = 0;
-    podcast_model_download_lock(app);
-    for (int i = 0; i < m->download_task_count; i++) {
-        DownloadTask *t = &m->download_tasks[i];
-        if (t->status == DOWNLOAD_STATUS_DOWNLOADING ||
-            t->status == DOWNLOAD_STATUS_FAILED) {
-            /* Skip the task the worker is actively downloading: resetting it
-             * mid-transfer (e.g. a WiFi-reconnect blip while the screen is off)
-             * would discard its in-flight bytes and restart it from 0. A stale
-             * DOWNLOADING task left by a reboot has no active transfer, so it
-             * is reset normally. */
-            if (ctx->dl.active && t->id == ctx->dl.current_task_id)
-                continue;
-            /* Was mid-download when power cut (DOWNLOADING), or a previous
-             * session ended with a transient failure (FAILED) — re-queue it so
-             * the task resumes on this boot. Re-downloads from the start when
-             * the partial file is gone; otherwise http resume picks up where it
-             * left off. Only a user delete removes a task permanently. */
-            t->status = DOWNLOAD_STATUS_PENDING;
-            t->progress = 0;
-            if (reset_count < 64) reset_ids[reset_count++] = t->id;
-        }
-        if (t->status == DOWNLOAD_STATUS_PENDING &&
-            t->audio_url[0] && t->file_path[0])
-            pending++;
-    }
-    podcast_model_download_unlock(app);
-    for (int i = 0; i < reset_count; i++) task_store_update(app, reset_ids[i]);
-
-    /* One wake is enough — the worker drains every PENDING task it finds. */
-    if (pending > 0 && ctx->dl.sem) {
-        xSemaphoreGive(ctx->dl.sem);
-        ESP_LOGI(TAG, "dl_resume: %d pending task(s), worker woken", pending);
-    }
+    /* Boot already recovered interrupted jobs. Failed history is retried only
+     * by an explicit user action, with bounded active admission. */
+    xSemaphoreGive(ctx->dl.sem);
 }
 
 static void dl_worker_start(PodcastApp *app)
@@ -1184,46 +1103,53 @@ int podcast_dl_bytes_per_audio_sec(void) {
 
 void controller_process_download(void)
 {
+    if (s_storage_reload_pending && !g_podcast_app.stopping) {
+        int64_t retry_now=esp_timer_get_time();
+        if(retry_now<s_storage_reload_retry_us)return;
+        s_storage_reload_retry_us=retry_now+1000000;
+        PodcastApp *app=&g_podcast_app;
+        PodcastCtrlCtx *ctx=ctl_ctx(app);
+        if (!ctx || !app->model) {
+            s_storage_reload_pending=false;s_storage_suspended=false;
+        } else if (!ctx->dl.running || ctx->dl.parked) {
+            if (task_store_load(app)<0 || !library_init(app)) return;
+            podcast_key_t *keys=NULL;int count=0,index=0;
+            if (!podcast_store_queue_load(&keys,&count,&index)) return;
+            free(app->model->queue);app->model->queue=keys;
+            app->model->queue_count=count;app->model->queue_index=index;app->model->queue_persistent=true;
+            app->model->current_episode_id=count?keys[index]:PODCAST_KEY_NONE;
+            app->model->player_playing=false;
+            s_storage_reload_pending=false;s_storage_suspended=false;
+            ctx->dl.user_paused=s_downloads_were_paused;
+            if (ctx->dl.sem&&!s_downloads_were_paused) xSemaphoreGive(ctx->dl.sem);
+            app_event_fire(APP_EVENT_DOWNLOAD_CHANGED,NULL);
+        }
+    }
     if (s_storage_suspended || g_podcast_app.stopping) return;
     PodcastApp *app = &g_podcast_app;
     PodcastCtrlCtx *ctx = ctl_ctx(app);
-    if (!app || !app->model || !ctx) return;
-
-    /* Push live download state to the global status bar (LVGL thread) */
+    if (!app->model || !ctx) return;
     lv_status_bar_t *sb = lv_status_bar_get();
     if (sb) {
-        bool active = ctx->dl.active;
-        lv_status_bar_set_download_speed(sb, active ? ctx->dl.speed_bps : -1);
-        lv_status_bar_set_download_active(sb, active);
+        lv_status_bar_set_download_speed(sb, ctx->dl.active ? ctx->dl.speed_bps : -1);
+        lv_status_bar_set_download_active(sb, ctx->dl.active);
     }
-
-    /* Bound per-iteration indexing work; pending items survive UI stalls. */
-    for (int budget = 0; budget < 2; ++budget) {
-        DownloadTask done;
-        bool found = false;
-        podcast_model_download_lock(app);
-        for (int i = 0; i < app->model->download_task_count; ++i) {
-            DownloadTask *t = &app->model->download_tasks[i];
-            if (!t->library_pending) continue;
-            done = *t;
-            t->library_pending = false;
-            found = true;
-            break;
-        }
-        podcast_model_download_unlock(app);
-        if (!found) break;
-        cache_local_add(app, done.channel_id, done.channel_title,
-                        done.episode_id, done.episode_title, done.audio_url,
-                        done.duration_sec, done.file_path, done.collection_id,
-                        done.pub_date);
+    int64_t now = esp_timer_get_time();
+    if (now < ctx->dl.next_index_retry_us) return;
+    ctx->dl.next_index_retry_us = now + 1000000;
+    bool terminal = false;
+    podcast_model_download_lock(app);
+    for (int i = 0; i < app->model->download_task_count; ++i)
+        if (app->model->download_tasks[i].status >= DOWNLOAD_STATUS_COMPLETED && !app->model->download_tasks[i].persist_dirty) terminal = true;
+    podcast_model_download_unlock(app);
+    if (terminal) {
+        library_init(app);
+        task_store_prune(app);
         app_event_fire(APP_EVENT_DOWNLOAD_COMPLETED, NULL);
     }
-
-    /* A failure (set by the worker) never reaches the done-ring, so refresh the
-     * UI here so the stats card leaves its stale "downloading" snapshot. */
-    if (__atomic_exchange_n(&ctx->dl.status_dirty, false, __ATOMIC_ACQ_REL)) {
-        app_event_fire(APP_EVENT_DOWNLOAD_CHANGED, NULL);
-    }
+    if (!ctx->dl.active && !audio_player_is_active()) podcast_store_cleanup(2);
+    playback_save();
+    if (__atomic_exchange_n(&ctx->dl.status_dirty, false, __ATOMIC_ACQ_REL)) app_event_fire(APP_EVENT_DOWNLOAD_CHANGED, NULL);
 }
 
 /* ── Cancel / delete download tasks ─────────────────────────────────────── */
@@ -1277,17 +1203,6 @@ void podcast_controller_delete_download_records(struct PodcastApp *app, const in
 static void podcast_proxy_url(char *out, int out_sz, const char *url,
                                const char *endpoint);
 
-static bool podcast_is_m4a_url(const char *url)
-{
-    if (!url) return false;
-    const char *q = strpbrk(url, "?#");
-    size_t n = q ? (size_t)(q - url) : strlen(url);
-    if (n < 4) return false;
-    const char *ext = url + n - 4;
-    return strncasecmp(ext, ".m4a", 4) == 0 ||
-           (n >= 4 && strncasecmp(ext, ".m4b", 4) == 0);
-}
-
 void podcast_media_url(char *out, int out_sz, const char *url)
 {
     if (!out || out_sz < 1) return;
@@ -1304,9 +1219,7 @@ void podcast_media_url(char *out, int out_sz, const char *url)
         return;
     }
 
-    /* Prefer direct CDN playback for formats the ADF reader can seek safely.
-     * Remote M4A is handled by podcast_controller_play_episode(): users are
-     * asked to download it first so playback uses the local seekable file. */
+    /* M4A now uses the native HTTPS Range/extractor source in audio_player. */
     snprintf(out, out_sz, "%s", url);
 }
 
@@ -1356,17 +1269,6 @@ static void podcast_proxy_url(char *out, int out_sz, const char *url,
 
 /* Build the on-SD path a downloaded episode is stored at. Shared by the
  * downloader (file naming) and the player (lookup) so they can never diverge. */
-static void podcast_local_audio_path(const char *ch_title, const char *ep_title,
-                                     char *out, int out_sz)
-{
-    char ch_safe[256], ep_safe[512];
-    snprintf(ch_safe, sizeof(ch_safe), "%s", ch_title ? ch_title : "unknown");
-    snprintf(ep_safe, sizeof(ep_safe), "%s.aac", ep_title ? ep_title : "audio");
-    for (char *p = ch_safe; *p; p++) if (strchr("\\/:*?\"<>|", *p)) *p = '_';
-    for (char *p = ep_safe; *p; p++) if (strchr("\\/:*?\"<>|", *p)) *p = '_';
-    snprintf(out, out_sz, DL_BASE_PATH "/%s/%s", ch_safe, ep_safe);
-}
-
 /* The final on-SD file is a seekable .aac (ADTS). The raw CDN bytes are M4A
  * (or occasionally MP3) and land in a scratch .m4a first, then are remuxed
  * into the .aac path. Derive the scratch path by swapping the extension. */
@@ -1380,34 +1282,22 @@ static void dl_scratch_path(const char *aac_path, char *out, int out_sz)
     }
 }
 
-/* Resolve the on-SD path of a downloaded episode from its local-library record.
- * The network feed can edit an episode's title after download (Ximalaya
- * truncates titles in-place), so a path derived from the CURRENT title no longer
- * matches the file that was written under the OLD title — the "shows as not
- * downloaded even though it's on SD" box bug. The local library keeps the title
- * as it was at download time, so match the network episode to its local record
- * by audio_url (the CDN URL is unchanged by a title edit, and is already the
- * key local_model_add dedups on) and derive the path from the LOCAL title.
- * Returns true and fills `out` when found. */
-static bool local_file_for_episode(struct PodcastApp *app, const Episode *ep,
-                                   char *out, int out_sz)
+/* Resolve the indexed asset version using stable channel and episode keys.
+ * Titles and list positions never determine a media path. */
+static bool local_file_for_episode(struct PodcastApp *app, const Episode *ep, char *out, int out_sz)
 {
-    PodcastModel *m = app->model;
-    if (!m || !ep || !ep->audio_url[0]) return false;
-
-    for (int i = 0; i < m->local_episode_count; i++) {
-        const Episode *le = &m->local_episodes[i];
-        if (!le->audio_url[0] || strcmp(le->audio_url, ep->audio_url) != 0)
-            continue;
-        const Channel *lch = podcast_model_get_channel_by_id(app, le->channel_id);
-        if (!lch) continue;
-        podcast_local_audio_path(lch->title, le->title, out, out_sz);
-        return true;
-    }
-    return false;
+    (void)app;
+    if (!ep || !out || out_sz < 1) return false;
+    if (ep->file_path[0]) { snprintf(out, out_sz, "%s", ep->file_path); return true; }
+    Episode *stored = malloc(sizeof(*stored));
+    if (!stored) return false;
+    bool ok = podcast_store_episode(ep->id, stored) && stored->file_path[0];
+    if (ok) snprintf(out, out_sz, "%s", stored->file_path);
+    free(stored);
+    return ok;
 }
 
-void podcast_controller_media_for_episode(struct PodcastApp *app, int eid,
+void podcast_controller_media_for_episode(struct PodcastApp *app, podcast_key_t eid,
                                           char *out, int out_sz)
 {
     if (!out || out_sz < 1) return;
@@ -1418,25 +1308,9 @@ void podcast_controller_media_for_episode(struct PodcastApp *app, int eid,
     /* Prefer the downloaded local file if present on SD (plays offline).
      * Resolve via the local library first so a post-download title change
      * still finds the file under its original on-SD name. */
-    char local[1536];
+    char local[512];
     if (local_file_for_episode(app, ep, local, sizeof(local))) {
-        FILE *f = fopen(local, "rb");
-        if (f) {
-            fclose(f);
-            snprintf(out, out_sz, "%s", local);
-            ESP_LOGI(TAG, "media: local file %s", local);
-            return;
-        }
-    }
-
-    /* Fallback: derive from the current titles (legacy/recovered entries whose
-     * audio_url is empty can't be matched by the library). */
-    const Channel *ch = podcast_model_get_channel_by_id(app, ep->channel_id);
-    if (ch) {
-        podcast_local_audio_path(ch->title, ep->title, local, sizeof(local));
-        FILE *f = fopen(local, "rb");
-        if (f) {
-            fclose(f);
+        if (library_file_complete(local)) {
             snprintf(out, out_sz, "%s", local);
             ESP_LOGI(TAG, "media: local file %s", local);
             return;
@@ -1447,62 +1321,55 @@ void podcast_controller_media_for_episode(struct PodcastApp *app, int eid,
     podcast_media_url(out, out_sz, ep->audio_url);
 }
 
-bool podcast_controller_episode_playable(struct PodcastApp *app, int eid)
+bool podcast_controller_episode_playable(struct PodcastApp *app, podcast_key_t eid)
 {
     /* Downloaded local file → plays offline regardless of format. */
     char media[2560];
     podcast_controller_media_for_episode(app, eid, media, sizeof(media));
     if (strncmp(media, "/sdcard/", 8) == 0) return true;
 
-    /* Remote stream: M4A can't be decoded without server transcoding (disabled),
-     * so it must be downloaded first. Other formats keep the old stream path. */
+    /* Both direct M4A and the existing MP3/AAC/HLS path can stream. */
     const Episode *ep = podcast_model_get_episode_by_id(app, eid);
-    return ep ? !podcast_is_m4a_url(ep->audio_url) : false;
+    return ep && ep->audio_url[0];
 }
 
-bool podcast_controller_is_downloaded(struct PodcastApp *app, int eid)
+bool podcast_controller_is_downloaded(struct PodcastApp *app, podcast_key_t eid)
 {
-    /* A network episode counts as "downloaded" only when its on-SD file exists
-     * AND is complete. Resolve through the local library (keyed by audio_url)
-     * first so a post-download title change still finds the file under its
-     * original name; probing completeness means a mid-download partial file
-     * never shows as done. */
+    /* A network episode is downloaded only when its indexed asset has a valid
+     * completion marker. A partial output never shows as done. */
     const Episode *ep = podcast_model_get_episode_by_id(app, eid);
     if (!ep) return false;
 
-    char local[1536];
+    char local[512];
     if (local_file_for_episode(app, ep, local, sizeof(local)))
-        return cache_local_file_complete(local);
+        return library_file_complete(local);
 
-    const Channel *ch = podcast_model_get_channel_by_id(app, ep->channel_id);
-    if (!ch) return false;
-    podcast_local_audio_path(ch->title, ep->title, local, sizeof(local));
-    return cache_local_file_complete(local);
+    return false;
 }
 
 void podcast_controller_toggle_play_pause(struct PodcastApp *app)
 {
     if (!app) return;
-    int eid = podcast_model_get_current_episode_id(app);
+    podcast_key_t eid = podcast_model_get_current_episode_id(app);
     /* "Nothing loaded" only when there is neither an episode nor an active
      * pipeline — the Recently Played flow plays a raw file with no episode id,
      * so the pipeline itself is the source of truth there. */
-    if (eid <= 0 && !audio_player_is_active()) return;
+    if (!podcast_key_valid(eid) && !audio_player_is_active()) return;
 
     if (podcast_model_is_playing(app)) {
         hal_audio_pause(true);
         podcast_model_set_playing(app, false);
-        ESP_LOGI(TAG, "toggle: pause (eid=%d)", eid);
+        ESP_LOGI(TAG, "toggle: pause (eid=%s)", eid.text);
     } else {
         /* Resume the paused pipeline in place — position preserved.
          * (audio_player keeps the pipeline alive across an intentional pause.) */
         hal_audio_pause(false);
         podcast_model_set_playing(app, true);
-        ESP_LOGI(TAG, "toggle: resume (eid=%d)", eid);
+        ESP_LOGI(TAG, "toggle: resume (eid=%s)", eid.text);
     }
 }
 
-void podcast_controller_play_episode(struct PodcastApp *app, int eid) {
+void podcast_controller_play_episode(struct PodcastApp *app, podcast_key_t eid) {
     const Episode *ep = podcast_model_get_episode_by_id(app, eid);
     if (!ep || !ep->audio_url[0]) return;
 
@@ -1510,14 +1377,8 @@ void podcast_controller_play_episode(struct PodcastApp *app, int eid) {
     podcast_controller_media_for_episode(app, eid, media, sizeof(media));
     if (!media[0]) return;
 
-    if (strncmp(media, "/sdcard/", 8) != 0 && podcast_is_m4a_url(ep->audio_url)) {
-        lv_toast_show(tr(STR_M4A_NEED_DOWNLOAD), 3000);
-        ESP_LOGI(TAG, "play: remote M4A requires download before playback");
-        podcast_model_set_playing(app, false);
-        return;
-    }
-
-    int ids[1] = {eid}; podcast_model_set_queue(app, ids, 1);
+    podcast_key_t ids[1] = {eid};
+    if(!podcast_key_equal(podcast_model_queue_current(app),eid)&&!podcast_model_set_queue(app,ids,1))return;
 
     /* A local file is played as-is — never fall back to the network. If it's
      * empty/missing (e.g. a download that failed), surface a clear error instead
@@ -1533,15 +1394,17 @@ void podcast_controller_play_episode(struct PodcastApp *app, int eid) {
     }
 
     podcast_model_set_playing(app, true);
-    hal_audio_play_file(media);
+    if(!hal_audio_play_file(media))podcast_model_set_playing(app,false);
 }
 
-void podcast_controller_play_channel(struct PodcastApp *app, int cid) {
+void podcast_controller_play_channel(struct PodcastApp *app, podcast_key_t cid) {
     int n; const Episode **eps = podcast_model_get_episodes_by_channel(app, cid, &n);
     if (!eps || !n) return;
-    int *ids = (int *)malloc(sizeof(int) * n);
+    podcast_key_t *ids = malloc(sizeof(*ids) * n);
+    if (!ids) { free((void *)eps); return; }
     for (int i=0;i<n;i++) ids[i]=eps[i]->id;
-    podcast_model_set_queue(app, ids, n); free(ids); free((void*)eps);
+    bool saved=podcast_model_set_queue(app,ids,n);free(ids);free((void*)eps);
+    if(!saved)return;
     podcast_model_set_playing(app, true);
     podcast_controller_play_episode(app, podcast_model_queue_current(app));
 }
@@ -1550,14 +1413,14 @@ void podcast_controller_play_channel(struct PodcastApp *app, int cid) {
 
 bool podcast_controller_download_episode(struct PodcastApp *app, const char *url,
     const char *title, const char *channel_title)
-{ return podcast_controller_download_episode_ex2(app, url, title, channel_title, 0, 0, 0, 0, NULL); }
+{ return podcast_controller_download_episode_ex2(app, url, title, channel_title, PODCAST_KEY_NONE, PODCAST_KEY_NONE, 0, 0, NULL); }
 
 bool podcast_controller_download_episode_ex(struct PodcastApp *app, const char *url,
-    const char *title, const char *channel_title, int ch_id, int ep_id)
+    const char *title, const char *channel_title, podcast_key_t ch_id, podcast_key_t ep_id)
 { return podcast_controller_download_episode_ex2(app, url, title, channel_title, ch_id, ep_id, 0, 0, NULL); }
 
 bool podcast_controller_download_episode_ex2(struct PodcastApp *app, const char *url,
-    const char *title, const char *channel_title, int ch_id, int ep_id, int dur, int col_id,
+    const char *title, const char *channel_title, podcast_key_t ch_id, podcast_key_t ep_id, int dur, uint64_t col_id,
     const char *pub_date)
 {
     if (s_storage_suspended) {
@@ -1569,14 +1432,14 @@ bool podcast_controller_download_episode_ex2(struct PodcastApp *app, const char 
     if (!ctx) return false;
 
     /* Keep this submission scratch off the 8 KB LVGL owner stack. */
-    struct { char path[1536]; char proxy_url[2560]; } *scratch = malloc(sizeof(*scratch));
+    struct { char proxy_url[2560]; } *scratch = malloc(sizeof(*scratch));
     if (!scratch) return false;
-    podcast_local_audio_path(channel_title, title, scratch->path, sizeof(scratch->path));
+    if (!podcast_key_valid(ch_id) || !podcast_key_valid(ep_id)) { free(scratch); return false; }
     if (!ctx->dl.running) dl_worker_start(app);
     podcast_download_url(scratch->proxy_url, sizeof(scratch->proxy_url), url);
 
     int task_id = task_store_create(app, title, channel_title, dur,
-                                     scratch->path, scratch->proxy_url,
+                                     NULL, scratch->proxy_url,
                                      ep_id, ch_id, col_id, pub_date);
     free(scratch);
     if (task_id < 0) {
@@ -1676,121 +1539,34 @@ int hal_sdcard_is_mounted(void) {
 }
 
 local_content_state_t podcast_controller_check_local_content(struct PodcastApp *app) {
-    bool sd = hal_sdcard_is_mounted(); int t = 0;
-    for (int c = 0; c < CHANNEL_CATEGORY_COUNT; c++) {
-        int n = 0; const Channel **p = podcast_model_get_downloaded_channels_by_category(app, (channel_category_t)c, &n);
-        t += n; if (p) free((void *)p);
-    }
-    podcast_model_set_local_state(app, sd, t > 0);
-    return sd ? (t > 0 ? LOCAL_HAS_CONTENT : LOCAL_NO_CONTENT) : LOCAL_SD_MISSING;
+    bool sd = hal_sdcard_is_mounted();
+    if (sd) library_init(app);
+    bool has = app->model && app->model->local_has_content;
+    podcast_model_set_local_state(app, sd, has);
+    return sd ? (has ? LOCAL_HAS_CONTENT : LOCAL_NO_CONTENT) : LOCAL_SD_MISSING;
 }
 
 void podcast_controller_poll(struct PodcastApp *a) { (void)a; }
 
 /* Delete a channel's local audio files on SD card + metadata.
  * Called from the Local page when user left-swipes a channel and confirms. */
-void podcast_controller_delete_channel_local(struct PodcastApp *app, int channel_id)
+void podcast_controller_delete_channel_local(struct PodcastApp *app, podcast_key_t channel_id)
 {
     if (!app || !app->model) return;
     PodcastModel *m = app->model;
-
-    /* 1. Find the channel */
-    const Channel *ch = NULL;
-    for (int i = 0; i < m->local_channel_count; i++) {
-        if (m->local_channels[i].id == channel_id) {
-            ch = &m->local_channels[i];
-            break;
-        }
+    for (int i = m->download_task_count - 1; i >= 0; --i) {
+        podcast_model_download_lock(app);
+        bool matches = podcast_key_equal(m->download_tasks[i].channel_id, channel_id);
+        int id = m->download_tasks[i].id;
+        podcast_model_download_unlock(app);
+        if (matches) podcast_controller_cancel_download_tasks(app, &id, 1);
     }
-    if (!ch) return;
-
-    printf("[INF] delete_channel_local: '%s' (id=%d)\n", ch->title, channel_id);
-    fflush(stdout);
-
-    /* 2. Delete each episode's audio file + count them */
-    int deleted_files = 0;
-    for (int i = 0; i < m->local_episode_count; i++) {
-        if (m->local_episodes[i].channel_id != channel_id) continue;
-
-        char audio_path[2048];
-        podcast_local_audio_path(ch->title, m->local_episodes[i].title,
-                                 audio_path, sizeof(audio_path));
-        if (remove(audio_path) == 0) {
-            printf("[INF] Deleted: %s\n", audio_path); fflush(stdout);
-            deleted_files++;
-        }
-    }
-
-    /* 3. Remove the channel directory (may fail if not empty — ignore) */
-    {
-        char ch_dir[1536];
-        char ch_safe[256];
-        snprintf(ch_safe, sizeof(ch_safe), "%s", ch->title);
-        for (char *p = ch_safe; *p; p++)
-            if (strchr("\\/:*?\"<>|", *p)) *p = '_';
-        snprintf(ch_dir, sizeof(ch_dir), DL_BASE_PATH "/%s", ch_safe);
-        remove(ch_dir);   /* best-effort; FATFS remove fails if dir not empty */
-    }
-
-    /* 4. Delete the bucket metadata file */
-    {
-        char meta[320];
-        snprintf(meta, sizeof(meta),
-                 DL_BASE_PATH "/.meta/%d.json",
-                 ch->collection_id > 0 ? ch->collection_id : channel_id);
-        remove(meta);
-    }
-
-    /* 5. Remove episodes from model */
-    {
-        int write = 0;
-        for (int i = 0; i < m->local_episode_count; i++) {
-            if (m->local_episodes[i].channel_id != channel_id) {
-                if (write != i) m->local_episodes[write] = m->local_episodes[i];
-                write++;
-            }
-        }
-        m->local_episode_count = write;
-        if (write > 0) {
-            Episode *ne = realloc(m->local_episodes, write * sizeof(Episode));
-            if (ne) m->local_episodes = ne;
-        } else {
-            free(m->local_episodes);
-            m->local_episodes = NULL;
-        }
-    }
-
-    /* 6. Remove channel from model */
-    {
-        int write = 0;
-        for (int i = 0; i < m->local_channel_count; i++) {
-            if (m->local_channels[i].id != channel_id) {
-                if (write != i) m->local_channels[write] = m->local_channels[i];
-                write++;
-            }
-        }
-        m->local_channel_count = write;
-        if (write > 0) {
-            Channel *nc = realloc(m->local_channels, write * sizeof(Channel));
-            if (nc) m->local_channels = nc;
-        } else {
-            free(m->local_channels);
-            m->local_channels = NULL;
-        }
-    }
-
-    /* 7. Update has_content flag */
-    m->local_has_content = (m->local_channel_count > 0);
-
-    printf("[INF] delete_channel_local: %d files deleted, done\n", deleted_files);
-    fflush(stdout);
+    if (podcast_store_remove_channel(channel_id)) library_init(app);
 }
 
-/* Delete one downloaded episode (audio file + library metadata).
- * Persistence lives in local_cache.c so the bucket rewrite shares the same
- * path/naming helpers the downloader/loader use. */
-void podcast_controller_delete_episode_local(struct PodcastApp *app, int episode_id)
+/* Hide the indexed asset transactionally; reclaim its files when idle. */
+void podcast_controller_delete_episode_local(struct PodcastApp *app, podcast_key_t episode_id)
 {
     if (!app || !app->model) return;
-    cache_local_remove_episode(app, episode_id);
+    library_remove_episode(app, episode_id);
 }

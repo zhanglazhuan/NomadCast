@@ -8,6 +8,8 @@
  *       → 离线: 展示离线提示 + 本地链接
  */
 #include <stdio.h>
+#include "../ui_identity.h"
+
 #include <stdlib.h>
 #include <string.h>
 #include "view_network.h"
@@ -505,10 +507,11 @@ static void on_card_clicked(lv_event_t* e) {
                   lv_indev_get_press_moved(indev)))
         return;
 
-    int channel_id = (int)(uintptr_t)lv_obj_get_user_data(card);
-    printf("[INF] Card clicked, channel_id=%d\n", channel_id); fflush(stdout);
-    int* id_ptr = malloc(sizeof(int));
-    *id_ptr = channel_id;
+    podcast_key_t channel_id = podcast_ui_get_key(card);
+    printf("[INF] Card clicked, channel_id=%s\n", channel_id.text); fflush(stdout);
+    podcast_channel_ref_t *id_ptr = malloc(sizeof(*id_ptr));
+    if (!id_ptr) return;
+    *id_ptr = (podcast_channel_ref_t){channel_id, false};
     PAGE_NAVIGATE_TO((&g_podcast_app), PAGE_NETWORK, PAGE_CHANNEL, id_ptr);
 }
 

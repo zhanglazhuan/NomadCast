@@ -10,12 +10,9 @@
 #include "../app.h"
 #include "lv_page.h"
 #include "lang.h"
+#include "ota.h"
 
 extern const lv_font_t *g_cjk_font;
-
-/* OTA 进度共享变量:-1 空闲, 0..100 进度, -2 失败。
- * 由 esp_event 任务写 (view_update.c 的 on_ota_progress),本页 LVGL 定时器读。 */
-volatile int g_ota_progress = -1;
 
 static lv_obj_t   *s_bar = NULL;
 static lv_obj_t   *s_label = NULL;
@@ -30,7 +27,7 @@ static void on_page_delete(lv_event_t *e) {
 
 static void poll_cb(lv_timer_t *t) {
     (void)t;
-    int pct = g_ota_progress;
+    int pct = ota_get_progress();
     if (pct == -2) {                       /* OTA worker 报告失败 */
         if (s_label) lv_label_set_text(s_label, tr(STR_UPDATE_FAILED));
         lv_timer_del(t);

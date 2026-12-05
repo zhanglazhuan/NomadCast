@@ -1,87 +1,50 @@
-/*
- * NomadCast — WiFi OTA Firmware Update
- *
- * Flow: manifest.json check → version compare → user confirm → download → flash → reboot
- *
- * Manifest format (JSON, hosted at any HTTPS URL):
- *   {"version":"1.2.0","url":"https://.../firmware.bin","size":720000,"changelog":"..."}
- */
-
 #pragma once
-
 #include <stdbool.h>
-#include <stddef.h>
-
 #include "server_config.h"
-
-/* Default manifest URL when no "upd_url" flash key is configured. */
 #define OTA_DEFAULT_MANIFEST_URL NOMADCAST_SERVER_BASE "/api/ota/check"
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* ── Types ──────────────────────────────────────────────────────────────── */
-
-/** Result of ota_check(). */
 typedef enum {
-    OTA_CHECK_UP_TO_DATE,        /* Same or newer version already running */
-    OTA_CHECK_UPDATE_AVAILABLE,  /* Remote version > running version */
-    OTA_CHECK_ERROR_NETWORK,     /* HTTP / DNS / TLS failure */
-    OTA_CHECK_ERROR_PARSE,       /* manifest.json parse error */
-    OTA_CHECK_ERROR_NO_URL,      /* Manifest URL not configured */
-    OTA_CHECK_ERROR_NO_FIRMWARE, /* Server OK but no firmware uploaded (404) */
+    OTA_CHECK_UP_TO_DATE, OTA_CHECK_UPDATE_AVAILABLE, OTA_CHECK_ERROR_NETWORK,
+    OTA_CHECK_ERROR_PARSE, OTA_CHECK_ERROR_NO_URL, OTA_CHECK_ERROR_NO_FIRMWARE,
+    OTA_CHECK_ERROR_BUSY,
 } ota_check_result_t;
+typedef void (*ota_check_cb_t)(ota_check_result_t result, const char *version,
+    const char *changelog, const char *url, const char *date, void *user_data);
+typedef enum {
+    OTA_STATE_IDLE, OTA_STATE_CHECKING, OTA_STATE_RESERVING, OTA_STATE_PREPARING,
+    OTA_STATE_INSTALLING, OTA_STATE_READY_TO_REBOOT, OTA_STATE_FAILED,
+} ota_state_t;
+typedef enum { OTA_PREPARE_WAIT, OTA_PREPARE_READY, OTA_PREPARE_REJECT } ota_prepare_result_t;
+/* Hooks run ONLY from ota_process() on the main/LVGL owner. prepare is polled
+ * for at most 20s. release undoes partial preparation exactly once on failure. */
+typedef struct {
+    ota_prepare_result_t (*prepare)(void);
+    void (*release)(void);
+} ota_runtime_hooks_t;
 
-typedef void (*ota_check_cb_t)(ota_check_result_t result,
-                               const char *new_version,
-                               const char *changelog,
-                               const char *firmware_url,
-                               const char *release_date,
-                               void *user_data);
-
-typedef void (*ota_progress_cb_t)(int percent, void *user_data);
-
-/* ── Lifecycle ──────────────────────────────────────────────────────────── */
-
-/** Confirm current firmware is valid (cancel rollback). Call once at boot. */
+/* After flash_store_init(), before application services. Does NOT confirm the
+ * image. Pending boots get a 120s startup and 15s main-loop heartbeat deadline. */
 void ota_init(void);
-
-/* ── Update check ───────────────────────────────────────────────────────── */
-
-/**
- * @brief Check for firmware update.
- *
- * Downloads manifest.json from the given URL, compares the "version" field
- * against the running firmware, and calls cb with the result.
- *
- * @param manifest_url  Full URL to manifest.json (HTTPS or HTTP).
- * @param cb            Called when check completes (from main task context).
- * @param user_data     Passed through to cb.
- */
-void ota_check(const char *manifest_url, ota_check_cb_t cb, void *user_data);
-
-/* ── Auto update ─────────────────────────────────────────────────────────── */
-
-/** Non-blocking auto-update: spawns a task that checks the manifest and, if a
- *  newer version is available, downloads + flashes it and reboots. */
-void ota_auto_update_check(const char *manifest_url);
-
-/* ── Download & install ─────────────────────────────────────────────────── */
-
-/**
- * @brief Download and install firmware from the given URL.
- *
- * Erases the next OTA slot, downloads, writes, validates, sets boot partition.
- * Call esp_restart() after this returns successfully.
- *
- * @param firmware_url  Full URL to the .bin file.
- * @param progress_cb   Called with percentage 0-100 (NULL for no feedback).
- * @param user_data     Passed through to progress_cb.
- * @return true on success, false on failure.
- */
-bool ota_perform(const char *firmware_url, ota_progress_cb_t progress_cb, void *user_data);
-
+void ota_set_runtime_hooks(const ota_runtime_hooks_t *hooks);
+/* After launcher/storage init. Missing SD/network are normal. Pending boots
+ * require healthy core UI/resources and 30s of healthy main-loop ticks. */
+void ota_boot_ready(bool resources_compatible);
+void ota_process(void);
+bool ota_boot_verifying(void);
+bool ota_is_busy(void);
+ota_state_t ota_get_state(void);
+int ota_get_progress(void); /* -1 indeterminate, 0..100, -2 failed */
+void ota_cancel(void);     /* cooperative; never frees a running worker */
+/* Synchronous, callback exactly once after HTTP cleanup in caller's context.
+ * Strings are borrowed for the duration of the callback. */
+void ota_check(const char *url, ota_check_cb_t cb, void *user_data);
+/* Reserves synchronously, copies URL/version. Main-thread preparation precedes
+ * worker creation. Service owns cleanup/reboot; callers must not reboot. */
+bool ota_start_install(const char *url, const char *expected_version);
+void ota_auto_update_check(const char *url);
 #ifdef __cplusplus
 }
 #endif

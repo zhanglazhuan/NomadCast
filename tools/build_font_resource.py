@@ -156,7 +156,7 @@ extern const lv_font_t font_harmony;
 extern const lv_font_t font_emergency;
 void font_harmony_bind(const uint8_t *, const lv_font_fmt_txt_glyph_dsc_t *);
 static const uint8_t font_resource_expected_header[] = {
-""" + c_bytes(header) + "\n};\n"
+""" + c_bytes(header) + "\n};\n" + "#define FONT_RESOURCE_HEADER_BYTES " + ", ".join(f"0x{b:02x}" for b in header) + "\n"
     return header + payload, metadata, emergency, generated_header
 
 

@@ -5,6 +5,7 @@
 #define PODCAST_BACKEND_H
 
 #include <stdbool.h>
+#include "identity.h"
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -25,7 +26,7 @@ extern "C" {
 
 /** A podcast channel (show) */
 typedef struct {
-    int     collection_id;
+    uint64_t collection_id;
     char    title[BK_MAX_TITLE];
     char    artist[BK_MAX_ARTIST];
     char    feed_url[BK_MAX_URL];
@@ -49,7 +50,7 @@ typedef struct {
     char    pub_date[128];
     char    description[BK_MAX_DESC];
     char    artwork_url[BK_MAX_URL];
-    int     collection_id;
+    uint64_t collection_id;
 } bk_episode_t;
 
 /** Search results */
@@ -129,7 +130,7 @@ int backend_fetch_chart(bk_channel_t **out, const char *country, int limit, int 
 int backend_search_podcasts_sync(bk_channel_t **out, const char *keyword, const char *country, int limit);
 
 /** Batch lookup channel details by collection IDs. Returns malloc'd bk_channel_t array. */
-int backend_lookup_batch_sync(const int *ids, int count, const char *country, bk_channel_t **out);
+int backend_lookup_batch_sync(const uint64_t *ids, int count, const char *country, bk_channel_t **out);
 
 /* ── Memory ───────────────────────────────────────────────────────────── */
 

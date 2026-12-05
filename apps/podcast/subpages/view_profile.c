@@ -1,3 +1,5 @@
+#include "../podcast_store.h"
+#include "../playback_store.h"
 /**
  * @file view_profile.c
  * @brief 我的页 — 用户信息 + 登录/登出 + 统计数据 + 菜单入口
@@ -213,8 +215,8 @@ static lv_obj_t* build_profile_page(struct PodcastApp* app, void* user_data) {
     lv_obj_clear_flag(stats, LV_OBJ_FLAG_SCROLLABLE);
 
     /* 真实统计数据: 播放时长(累加各集播放位置) + 已下载集数 */
-    int play_hours = cache_playback_total_sec() / 3600;
-    int downloads  = app->model ? app->model->local_episode_count : 0;
+    int play_hours = playback_total_sec() / 3600;
+    int downloads  = podcast_store_library_count();
     char play_val[16], dl_val[16];
     snprintf(play_val, sizeof(play_val), "%d", play_hours);
     snprintf(dl_val, sizeof(dl_val), "%d", downloads);

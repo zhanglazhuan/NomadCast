@@ -1,3 +1,4 @@
+#include "podcast_store.h"
 /**
  * @file model.c — Podcast data model (Channel/Episode)
  */
@@ -27,7 +28,6 @@ void podcast_model_init(struct PodcastApp *app)
             vSemaphoreDelete(app->model->download_mutex);
             free(app->model); app->model = NULL; return;
         }
-        app->model->next_download_id = 1;
         app->model->net_state = NET_STATE_IDLE;
         app->model->font_size = flash_get_i32("podcast", "font", 2);          /* default Large */
         app->model->download_quality = flash_get_i32("podcast", "qual", 1);   /* default Medium */
@@ -69,7 +69,7 @@ void podcast_model_deinit(struct PodcastApp *app)
     if (m->download_mutex) vSemaphoreDelete(m->download_mutex);
     if (m->task_store_mutex) vSemaphoreDelete(m->task_store_mutex);
     free(m->network_channels); free(m->network_episodes);
-    free(m->local_channels); free(m->local_episodes);
+    free(m->local_channels); free(m->lookup_episode); free(m->lookup_channel);
     free(m->queue); free(m->download_tasks);
     free(m->search_results.channels); free(m->search_results.episodes);
     free(m->current_channel_episodes);
@@ -85,19 +85,18 @@ void podcast_model_download_unlock(struct PodcastApp *app) {
 
 /* ── Helpers ──────────────────────────────────────────────────────────── */
 
-static Channel *find_channel_by_id(PodcastModel *m, int channel_id) {
+static Channel *find_channel_by_id(PodcastModel *m, podcast_key_t channel_id) {
     for (int i = 0; i < m->network_channel_count; i++)
-        if (m->network_channels[i].id == channel_id) return &m->network_channels[i];
+        if (podcast_key_equal(m->network_channels[i].id, channel_id)) return &m->network_channels[i];
     for (int i = 0; i < m->local_channel_count; i++)
-        if (m->local_channels[i].id == channel_id) return &m->local_channels[i];
+        if (podcast_key_equal(m->local_channels[i].id, channel_id)) return &m->local_channels[i];
+    if (m->current_channel && podcast_key_equal(m->current_channel->id, channel_id)) return m->current_channel;
     return NULL;
 }
 
-static Episode *find_episode_by_id(PodcastModel *m, int episode_id) {
+static Episode *find_episode_by_id(PodcastModel *m, podcast_key_t episode_id) {
     for (int i = 0; i < m->network_episode_count; i++)
-        if (m->network_episodes[i].id == episode_id) return &m->network_episodes[i];
-    for (int i = 0; i < m->local_episode_count; i++)
-        if (m->local_episodes[i].id == episode_id) return &m->local_episodes[i];
+        if (podcast_key_equal(m->network_episodes[i].id, episode_id)) return &m->network_episodes[i];
     return NULL;
 }
 
@@ -106,6 +105,7 @@ static Episode *find_episode_by_id(PodcastModel *m, int episode_id) {
 void podcast_model_import_channels(struct PodcastApp *app, Channel *channels, int count)
 {
     PodcastModel *m = app->model; if (!m) return;
+    if (channels && count > 0) podcast_store_channels(channels, count);
     free(m->network_channels);
     m->network_channels = channels; m->network_channel_count = count;
     for (int c = 0; c < CHANNEL_CATEGORY_COUNT; c++)
@@ -134,6 +134,8 @@ void podcast_model_set_search_results(struct PodcastApp *app,
     Channel *channels, int cc, Episode *episodes, int ec, const char *query)
 {
     PodcastModel *m = app->model; if (!m) return;
+    if (channels && cc > 0) podcast_store_channels(channels, cc);
+    if (episodes && ec > 0) podcast_store_episodes(episodes, ec);
     free(m->search_results.channels); free(m->search_results.episodes);
     m->search_results.channels = channels; m->search_results.channel_count = cc;
     m->search_results.episodes = episodes; m->search_results.episode_count = ec;
@@ -158,13 +160,17 @@ void podcast_model_set_net_state(struct PodcastApp *app, net_state_t state, cons
 
 /* ── Channel queries ──────────────────────────────────────────────────── */
 
-const Channel *podcast_model_get_channel_by_id(struct PodcastApp *app, int channel_id)
+const Channel *podcast_model_get_channel_by_id(struct PodcastApp *app, podcast_key_t channel_id)
 {
     if (!app->model) return NULL;
     for (int i = 0; i < app->model->search_results.channel_count; i++)
-        if (app->model->search_results.channels[i].id == channel_id)
+        if (podcast_key_equal(app->model->search_results.channels[i].id, channel_id))
             return &app->model->search_results.channels[i];
-    return find_channel_by_id(app->model, channel_id);
+    const Channel *hot = find_channel_by_id(app->model, channel_id);
+    if (hot) return hot;
+    PodcastModel *m = app->model;
+    if (!m->lookup_channel) m->lookup_channel = calloc(1, sizeof(*m->lookup_channel));
+    return m->lookup_channel && podcast_store_channel(channel_id, false, m->lookup_channel) ? m->lookup_channel : NULL;
 }
 
 int podcast_model_get_channel_count_by_category(struct PodcastApp *app, channel_category_t cat)
@@ -174,6 +180,22 @@ int podcast_model_get_channel_count_by_category(struct PodcastApp *app, channel_
     for (int i = 0; i < m->network_channel_count; i++)
         if (m->network_channels[i].category == cat) c++;
     return c;
+}
+
+const Channel *podcast_model_get_channel_for_view(struct PodcastApp *app, podcast_key_t key, bool local_view)
+{
+    PodcastModel *m = app ? app->model : NULL;
+    if (!m) return NULL;
+    if (local_view) {
+        if (!m->lookup_channel) m->lookup_channel = calloc(1, sizeof(*m->lookup_channel));
+        return m->lookup_channel && podcast_store_channel(key, true, m->lookup_channel) ? m->lookup_channel : NULL;
+    }
+    for (int i = 0; i < m->search_results.channel_count; ++i)
+        if (podcast_key_equal(m->search_results.channels[i].id, key)) return &m->search_results.channels[i];
+    for (int i = 0; i < m->network_channel_count; ++i)
+        if (podcast_key_equal(m->network_channels[i].id, key)) return &m->network_channels[i];
+    return m->current_channel && !m->current_channel->downloaded &&
+           podcast_key_equal(m->current_channel->id, key) ? m->current_channel : NULL;
 }
 
 const Channel **podcast_model_get_channels_by_category(struct PodcastApp *app, channel_category_t cat, int *out)
@@ -191,10 +213,10 @@ const Channel **podcast_model_get_channels_by_category(struct PodcastApp *app, c
 
 /* ── Episode queries ──────────────────────────────────────────────────── */
 
-const Episode **podcast_model_get_episodes_by_channel(struct PodcastApp *app, int channel_id, int *out)
+const Episode **podcast_model_get_episodes_by_channel(struct PodcastApp *app, podcast_key_t channel_id, int *out)
 {
     PodcastModel *m = app->model; *out = 0; if (!m) return NULL;
-    if (m->current_channel && m->current_channel->id == channel_id && m->current_channel_episodes) {
+    if (m->current_channel && podcast_key_equal(m->current_channel->id, channel_id) && m->current_channel_episodes) {
         int n = m->current_channel_episode_count;
         const Episode **r = (const Episode **)malloc(sizeof(Episode *) * n);
         if (!r) return NULL;
@@ -203,40 +225,44 @@ const Episode **podcast_model_get_episodes_by_channel(struct PodcastApp *app, in
     }
     int n = 0;
     for (int i = 0; i < m->network_episode_count; i++)
-        if (m->network_episodes[i].channel_id == channel_id) n++;
+        if (podcast_key_equal(m->network_episodes[i].channel_id, channel_id)) n++;
     if (!n) return NULL;
     const Episode **r = (const Episode **)malloc(sizeof(Episode *) * n);
     if (!r) return NULL;
     int idx = 0;
     for (int i = 0; i < m->network_episode_count; i++)
-        if (m->network_episodes[i].channel_id == channel_id) r[idx++] = &m->network_episodes[i];
+        if (podcast_key_equal(m->network_episodes[i].channel_id, channel_id)) r[idx++] = &m->network_episodes[i];
     *out = n; return r;
 }
 
-const Episode *podcast_model_get_episode_by_id(struct PodcastApp *app, int episode_id)
+const Episode *podcast_model_get_episode_by_id(struct PodcastApp *app, podcast_key_t episode_id)
 {
     if (!app->model) return NULL;
     for (int i = 0; i < app->model->current_channel_episode_count; i++)
-        if (app->model->current_channel_episodes[i].id == episode_id)
+        if (podcast_key_equal(app->model->current_channel_episodes[i].id, episode_id))
             return &app->model->current_channel_episodes[i];
     for (int i = 0; i < app->model->search_results.episode_count; i++)
-        if (app->model->search_results.episodes[i].id == episode_id)
+        if (podcast_key_equal(app->model->search_results.episodes[i].id, episode_id))
             return &app->model->search_results.episodes[i];
-    return find_episode_by_id(app->model, episode_id);
+    const Episode *hot = find_episode_by_id(app->model, episode_id);
+    if (hot) return hot;
+    PodcastModel *m = app->model;
+    if (!m->lookup_episode) m->lookup_episode = calloc(1, sizeof(*m->lookup_episode));
+    return m->lookup_episode && podcast_store_episode(episode_id, m->lookup_episode) ? m->lookup_episode : NULL;
 }
 
-void podcast_model_update_episode_duration(struct PodcastApp *app, int episode_id, int duration_sec)
+void podcast_model_update_episode_duration(struct PodcastApp *app, podcast_key_t episode_id, int duration_sec)
 {
     PodcastModel *m = app->model;
-    if (!m || episode_id <= 0 || duration_sec <= 0) return;
+    if (!m || !podcast_key_valid(episode_id) || duration_sec <= 0) return;
     for (int i = 0; i < m->current_channel_episode_count; i++)
-        if (m->current_channel_episodes[i].id == episode_id)
+        if (podcast_key_equal(m->current_channel_episodes[i].id, episode_id))
             m->current_channel_episodes[i].duration_sec = duration_sec;
     for (int i = 0; i < m->search_results.episode_count; i++)
-        if (m->search_results.episodes[i].id == episode_id)
+        if (podcast_key_equal(m->search_results.episodes[i].id, episode_id))
             m->search_results.episodes[i].duration_sec = duration_sec;
     for (int i = 0; i < m->network_episode_count; i++)
-        if (m->network_episodes[i].id == episode_id)
+        if (podcast_key_equal(m->network_episodes[i].id, episode_id))
             m->network_episodes[i].duration_sec = duration_sec;
 }
 
@@ -264,34 +290,41 @@ bool podcast_model_has_local_content(struct PodcastApp *app) { return app->model
 
 /* ── Player queue ─────────────────────────────────────────────────────── */
 
-void podcast_model_set_queue(struct PodcastApp *app, const int *ids, int count)
+bool podcast_model_set_queue_at(struct PodcastApp *app, const podcast_key_t *ids, int count, int index)
 {
-    PodcastModel *m = app->model; if (!m) return;
-    free(m->queue);
-    m->queue = (int *)malloc(sizeof(int) * count);
-    if (m->queue) {
-        memcpy(m->queue, ids, sizeof(int) * count);
-        m->queue_count = count; m->queue_index = 0;
-        m->player_playing = false; m->current_episode_id = count ? ids[0] : 0;
-    }
+    PodcastModel *m=app->model;if(!m)return false;
+    if(count<0||count>512||(count&&(!ids||index<0||index>=count))||(!count&&index!=0))return false;
+    podcast_key_t *next=count?malloc(sizeof(*next)*(size_t)count):NULL;
+    if(count&&!next)return false;
+    if(count)memcpy(next,ids,sizeof(*next)*(size_t)count);
+    if(m->local_sd_mounted&&!podcast_store_queue_save(next,count,index)){free(next);return false;}
+    m->queue_persistent=m->local_sd_mounted;
+    free(m->queue);m->queue=next;m->queue_count=count;m->queue_index=index;
+    m->player_playing=false;m->current_episode_id=count?next[index]:PODCAST_KEY_NONE;
+    return true;
 }
-int podcast_model_queue_next(struct PodcastApp *app) {
+bool podcast_model_set_queue(struct PodcastApp *app, const podcast_key_t *ids, int count) {
+    return podcast_model_set_queue_at(app,ids,count,0);
+}
+podcast_key_t podcast_model_queue_next(struct PodcastApp *app) {
     PodcastModel *m = app->model;
-    if (!m || !m->queue || m->queue_index >= m->queue_count - 1) return -1;
+    if (!m || !m->queue || m->queue_index >= m->queue_count - 1) return PODCAST_KEY_NONE;
+    if (m->queue_persistent && !podcast_store_queue_index(m->queue_index+1)) return PODCAST_KEY_NONE;
     m->queue_index++; m->current_episode_id = m->queue[m->queue_index]; return m->current_episode_id;
 }
-int podcast_model_queue_prev(struct PodcastApp *app) {
+podcast_key_t podcast_model_queue_prev(struct PodcastApp *app) {
     PodcastModel *m = app->model;
-    if (!m || !m->queue || m->queue_index <= 0) return -1;
+    if (!m || !m->queue || m->queue_index <= 0) return PODCAST_KEY_NONE;
+    if (m->queue_persistent && !podcast_store_queue_index(m->queue_index-1)) return PODCAST_KEY_NONE;
     m->queue_index--; m->current_episode_id = m->queue[m->queue_index]; return m->current_episode_id;
 }
-int podcast_model_queue_current(struct PodcastApp *app) {
+podcast_key_t podcast_model_queue_current(struct PodcastApp *app) {
     PodcastModel *m = app->model;
-    return (m && m->queue && m->queue_count > 0) ? m->queue[m->queue_index] : -1;
+    return (m && m->queue && m->queue_count > 0) ? m->queue[m->queue_index] : PODCAST_KEY_NONE;
 }
 void podcast_model_set_playing(struct PodcastApp *app, bool p) { if (app->model) app->model->player_playing = p; }
 bool podcast_model_is_playing(struct PodcastApp *app) { return app->model && app->model->player_playing; }
-int podcast_model_get_current_episode_id(struct PodcastApp *app) { return app->model ? app->model->current_episode_id : 0; }
+podcast_key_t podcast_model_get_current_episode_id(struct PodcastApp *app) { return app->model ? app->model->current_episode_id : PODCAST_KEY_NONE; }
 
 /* ── Search history ───────────────────────────────────────────────────── */
 
@@ -458,7 +491,11 @@ void podcast_model_set_current_channel(struct PodcastApp *app, const Channel *ch
     free(m->current_channel_episodes);
     m->current_channel_episodes = episodes; m->current_channel_episode_count = n;
     m->current_channel_total_episodes = n; /* default: same as loaded */
-    if (channel) m->current_channel = find_channel_by_id(m, channel->id);
+    if (channel) {
+        m->current_channel_snapshot = *channel;
+        m->current_channel_id = channel->id;
+        m->current_channel = &m->current_channel_snapshot;
+    }
 }
 const Channel *podcast_model_get_current_channel(struct PodcastApp *app) { return app->model ? app->model->current_channel : NULL; }
 const Episode *podcast_model_get_current_channel_episode(struct PodcastApp *app, int idx) {

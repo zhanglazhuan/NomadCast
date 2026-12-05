@@ -33,10 +33,10 @@ bool http_download_to_file(const char *url, const char *file_path,
 /* ── Audio playback (ESP32 only, through ADF pipeline) ──────────────────── */
 #ifndef _WIN32
 #include "audio_player.h"
-static inline void hal_audio_play_file(const char *path) {
-    audio_player_init();
-    audio_player_play(path);
+static inline bool hal_audio_play_file(const char *path) {
+    return audio_player_init() && audio_player_play(path);
 }
+static inline bool hal_audio_is_playing(void) { return audio_player_is_playing(); }
 static inline void hal_audio_stop(void)  { audio_player_stop(); }
 static inline void hal_audio_pause(bool pause) { audio_player_pause(pause); }
 static inline int  hal_audio_get_position_sec(void) { return audio_player_get_position_sec(); }

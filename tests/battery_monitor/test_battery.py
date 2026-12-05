@@ -147,6 +147,7 @@ static bool app_running, handles_idle = true, usb_enabled, usb_busy;
 static int warnings, critical_notices, stop_requests, stops, flushes, sleeps, blocked;
 static int64_t esp_timer_get_time(void) { return now; }
 static void sleep_monitor_wake(void) {}
+static void ota_cancel(void) {}
 static void display_controller_wake(void) {}
 static void sleep_monitor_set_auto_power_off_timeout(int m) { assert(m == 0); }
 static void sleep_monitor_set_timeout(int m) { assert(m == 0); }

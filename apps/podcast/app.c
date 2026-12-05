@@ -1,3 +1,4 @@
+#include "playback_store.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -11,7 +12,8 @@
 #include "view.h"
 #include "controller.h"
 #include "cache.h"
-#include "local_cache.h"
+#include "podcast_store.h"
+#include "library_store.h"
 #include "hal.h"
 #include "flash_store.h"
 #include "lang.h"
@@ -30,34 +32,18 @@ static bool podcast_app_start(lv_obj_t *root, lv_group_t *group)
 {
     (void)root; (void)group;
 
+    podcast_json_init();
+    if (!media_db_init()) return false;
     podcast_model_init(&g_podcast_app);
     if (!g_podcast_app.model) return false;
-    if (task_store_load(&g_podcast_app) < 0) return false;
+    if (hal_sdcard_is_mounted() && task_store_load(&g_podcast_app) < 0) return false;
 
-    /* Seed the local library from .meta.json BEFORE any completion can rewrite
-     * it — otherwise the first cache_local_add of the session starts from an
-     * empty model and truncates every earlier session's entries. */
-    cache_local_init(&g_podcast_app);
-
-    /* Backfill: recover completed downloads missing from the index (lost to a
-     * truncated/interrupted .meta.json, or boots that never loaded it). Keyed
-     * by episode id so already-present entries aren't duplicated. */
-    {
-        PodcastModel *m = g_podcast_app.model;
-        for (int i = 0; i < m->download_task_count; i++) {
-            DownloadTask *t = &m->download_tasks[i];
-            if (t->status == DOWNLOAD_STATUS_COMPLETED && t->episode_id > 0 &&
-                !cache_local_has_episode(&g_podcast_app, t->episode_id) &&
-                !cache_local_has_path(&g_podcast_app, t->file_path)) {
-                cache_local_add(&g_podcast_app, t->channel_id, t->channel_title,
-                                t->episode_id, t->episode_title, t->audio_url,
-                                t->duration_sec, t->file_path, t->collection_id,
-                                t->pub_date);
-            }
-        }
+    if (hal_sdcard_is_mounted()) {
+        if (!library_init(&g_podcast_app) || !playback_init(&g_podcast_app)) return false;
+        if (!podcast_store_queue_load(&g_podcast_app.model->queue, &g_podcast_app.model->queue_count, &g_podcast_app.model->queue_index)) return false;
+        g_podcast_app.model->queue_persistent = true;
+        if (g_podcast_app.model->queue_count) g_podcast_app.model->current_episode_id = g_podcast_app.model->queue[g_podcast_app.model->queue_index];
     }
-
-    cache_playback_init(&g_podcast_app);
     podcast_view_init(&g_podcast_app);
     if (!g_podcast_app.view) return false;
     g_podcast_app.view->page_nav.nav_ctx = NULL;
@@ -115,13 +101,13 @@ static bool podcast_app_stop(void)
     if (!g_podcast_app.stopping) {
         /* Snapshot before stop resets the audio clock. Page cleanup runs after
          * the cooperative worker shutdown and would otherwise only see 0. */
-        int eid = podcast_model_get_current_episode_id(&g_podcast_app);
+        podcast_key_t eid = podcast_model_get_current_episode_id(&g_podcast_app);
         const Episode *ep = podcast_model_get_episode_by_id(&g_podcast_app, eid);
         int pos = hal_audio_get_position_sec();
         if (ep && pos > 0)
-            cache_playback_set_position(eid, ep->channel_id, pos,
+            playback_set_position(eid, ep->channel_id, pos,
                                         hal_audio_get_duration_sec());
-        cache_playback_save();
+        playback_save();
         hal_audio_stop();
     }
     g_podcast_app.stopping = true;

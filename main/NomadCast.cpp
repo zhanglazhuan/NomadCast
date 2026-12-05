@@ -39,6 +39,7 @@ extern "C" {
 #include "app_event.h"  /* app_event_fire, APP_EVENT_KEY_PLAY_PAUSE */
 #include "sleep_monitor.h"
 #include "alarm_service.h"
+#include "alarm_tone.h"
 #include "flash_store.h"
 #include "clock.h"
 #include "lang.h"
@@ -56,6 +57,8 @@ extern "C" {
 #include "log_uploader.h"
 #include "monitor.h"
 #include "font_resource.h"
+#include "media_db.h"
+#include "lv_toast.h"
 
 /* SD card */
 #include "esp_vfs_fat.h"
@@ -76,6 +79,8 @@ void settings_app_register(void);
 #include "esp_check.h"  /* ESP_RETURN_ON_ERROR */
 
 static const char *TAG = "NomadCast";
+static bool s_font_resource_compatible;
+static bool s_ota_auto_check_pending;
 
 /* CJK font with Montserrat fallback for LV_SYMBOL_* glyphs */
 static lv_font_t s_font_harmony_with_fb;  /* mutable copy — allows fallback chaining */
@@ -214,7 +219,7 @@ static void enter_power_off_sleep(bool low_battery)
 /* ---- Long-press / idle shutdown ---- */
 static void power_off(void)
 {
-    if (battery_shutdown_active() || battery_is_critical()) return;
+    if (battery_shutdown_active() || battery_is_critical() || ota_is_busy() || ota_boot_verifying()) return;
     ESP_LOGI(TAG, "Power off");
     audio_player_stop();  /* captures and persists local-file resume position */
     log_system_shutdown();
@@ -320,6 +325,7 @@ static void on_battery_event(app_event_t event, const void *data)
         display_controller_wake();
         battery_notice_show(false);
     } else if (event == APP_EVENT_BATTERY_CRITICAL) {
+        ota_cancel(); /* protect the running slot; let critical shutdown proceed */
         const app_event_battery_t *battery = (const app_event_battery_t *)data;
         s_battery_protection_ctx.state = BATTERY_SHUTDOWN_ANNOUNCING;
         s_battery_protection_ctx.started_us = esp_timer_get_time();
@@ -347,6 +353,7 @@ static void battery_protection_init(void)
 /* ---- Key event callback ---- */
 static void on_key_event(input_event_t event, void *data)
 {
+    if (ota_is_busy()) return; /* consume keys without replay after a failed OTA */
     switch (event) {
     case INPUT_EVENT_VOL_DOWN:
         ESP_LOGI(TAG, "KEY: Vol-");
@@ -447,6 +454,7 @@ static void lvgl_display_init(esp_lcd_panel_handle_t panel)
 {
     lv_init();
     esp_err_t font_err = font_resource_init();
+    s_font_resource_compatible = font_err == ESP_OK;
     if (font_err != ESP_OK) {
         ESP_LOGW(TAG, "Font resource unavailable (%s); using built-in emergency font",
                  esp_err_to_name(font_err));
@@ -535,8 +543,8 @@ static void lvgl_tick_start(void)
         .skip_unhandled_events = false,
     };
     esp_timer_handle_t tick_handle;
-    esp_timer_create(&tick_args, &tick_handle);
-    esp_timer_start_periodic(tick_handle, 1000);
+    ESP_ERROR_CHECK(esp_timer_create(&tick_args, &tick_handle));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(tick_handle, 1000));
 }
 
 static void system_services_init(const app_context_t *app)
@@ -647,16 +655,10 @@ static void wifi_auto_connect(void)
 
 static void ota_services_init(void)
 {
-    ota_init();
-
     /* Auto-update is opt-in.  The settings namespace is cleared by factory
      * reset, so the single persisted flag remains the source of truth. */
     bool auto_update = flash_get_bool("settings", "autoup", false);
-    if (auto_update && hal_wifi_is_connected()) {
-        char update_url[256];
-        flash_get_str("settings", "upd_url", update_url, sizeof(update_url), "");
-        ota_auto_update_check(update_url[0] ? update_url : OTA_DEFAULT_MANIFEST_URL);
-    }
+    s_ota_auto_check_pending = auto_update && hal_wifi_is_connected();
 }
 
 static void launcher_start(app_context_t *app)
@@ -755,9 +757,12 @@ static void storage_init(void)
     log_system_init();
 }
 
+static void ota_runtime_render(void);
+
 static void main_event_loop(void)
 {
     while (1) {
+        sleep_monitor_set_inhibited(ota_is_busy() || ota_boot_verifying());
         if (!battery_shutdown_active()) app_event_process();
         if (battery_shutdown_active()) {
             /* Keep cooperative teardown/rendering alive, without processing
@@ -766,16 +771,25 @@ static void main_event_loop(void)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        input_process();
+        if (ota_is_busy()) input_discard_pending();
+        else input_process();
         hal_wifi_process();
         settings_app_process();
         usb_storage_process();
         if (usb_storage_enabled() || usb_storage_busy()) sleep_monitor_notify_activity();
         controller_process_download();
         audio_player_process();
-        alarm_service_process();
+        if (!ota_is_busy()) alarm_service_process();
 
         uint32_t delay = lv_timer_handler();
+        ota_runtime_render();
+        ota_process(); /* heartbeat only after a complete owner-loop iteration */
+        if (s_ota_auto_check_pending && !ota_boot_verifying() && !ota_is_busy()) {
+            s_ota_auto_check_pending = false;
+            char update_url[256];
+            flash_get_str("settings", "upd_url", update_url, sizeof(update_url), "");
+            ota_auto_update_check(update_url[0] ? update_url : OTA_DEFAULT_MANIFEST_URL);
+        }
         /* Service non-LVGL events even when LVGL has no imminent timers. */
         if (delay > 10) delay = 10;
         TickType_t ticks = pdMS_TO_TICKS(delay);
@@ -803,6 +817,76 @@ static void storage_resume_local(void)
     podcast_controller_restore_storage();
 }
 
+typedef struct {
+    bool started, storage_blocked, db_suspended, logs_stopped;
+    lv_obj_t *overlay, *bar;
+} ota_runtime_ctx_t;
+static ota_runtime_ctx_t s_ota_runtime_ctx;
+
+/* Runs on the owner thread. Never free resources still owned by an app/worker.
+ * The system-layer overlay prevents launching work during cooperative stop. */
+static ota_prepare_result_t ota_runtime_prepare(void)
+{
+    if (battery_shutdown_active() || battery_is_critical() || battery_get_percent() < 30 ||
+        usb_storage_enabled() || usb_storage_busy()) return OTA_PREPARE_REJECT;
+    if (!s_ota_runtime_ctx.started) {
+        s_ota_runtime_ctx.started = true;
+        sleep_monitor_set_inhibited(true);
+        sleep_monitor_wake();
+        s_ota_runtime_ctx.overlay = lv_obj_create(lv_layer_sys());
+        lv_obj_set_size(s_ota_runtime_ctx.overlay, LV_PCT(100), LV_PCT(100));
+        lv_obj_set_style_bg_opa(s_ota_runtime_ctx.overlay, LV_OPA_COVER, 0);
+        lv_obj_t *label = lv_label_create(s_ota_runtime_ctx.overlay);
+        lv_obj_set_width(label, LV_PCT(100));
+        lv_obj_set_style_text_font(label, g_cjk_font, 0);
+        lv_label_set_recolor(label, true);
+        lv_label_set_text(label, tr(STR_UPGRADING));
+        s_ota_runtime_ctx.bar = lv_bar_create(s_ota_runtime_ctx.overlay);
+        lv_obj_set_width(s_ota_runtime_ctx.bar, LV_PCT(100));
+        lv_obj_align(s_ota_runtime_ctx.bar, LV_ALIGN_CENTER, 0, 25);
+        alarm_service_dismiss();
+        log_uploader_pause(true);
+        podcast_controller_suspend_storage();
+        app_manager_delete();
+        audio_player_stop();
+    }
+    if (app_manager_is_app_running() || audio_player_is_active() || !alarm_tone_is_stopped())
+        return OTA_PREPARE_WAIT;
+    if (!s_ota_runtime_ctx.storage_blocked) {
+        s_ota_runtime_ctx.db_suspended = true;
+        if (!media_db_suspend()) return OTA_PREPARE_REJECT;
+        log_system_shutdown();
+        s_ota_runtime_ctx.logs_stopped = true;
+        lv_image_cache_drop(NULL);
+        lv_image_header_cache_drop(NULL);
+        sd_access_guard_block(true);
+        s_ota_runtime_ctx.storage_blocked = true;
+    }
+    return sd_access_guard_idle() ? OTA_PREPARE_READY : OTA_PREPARE_WAIT;
+}
+
+static void ota_runtime_release(void)
+{
+    if (s_ota_runtime_ctx.storage_blocked) sd_access_guard_block(false);
+    if (s_ota_runtime_ctx.db_suspended) media_db_resume();
+    if (s_ota_runtime_ctx.logs_stopped && !battery_shutdown_active()) log_system_init();
+    if (s_ota_runtime_ctx.started && !battery_shutdown_active()) {
+        log_uploader_pause(false);
+        podcast_controller_restore_storage();
+    }
+    if (s_ota_runtime_ctx.overlay) lv_obj_delete(s_ota_runtime_ctx.overlay);
+    memset(&s_ota_runtime_ctx, 0, sizeof(s_ota_runtime_ctx));
+    sleep_monitor_set_inhibited(ota_boot_verifying());
+    lv_toast_show(tr(STR_UPDATE_FAILED), 3000);
+}
+
+static void ota_runtime_render(void)
+{
+    if (s_ota_runtime_ctx.bar && ota_get_progress() >= 0)
+        lv_bar_set_value(s_ota_runtime_ctx.bar, ota_get_progress(), LV_ANIM_OFF);
+    if (ota_is_busy() && battery_is_critical()) ota_cancel();
+}
+
 extern "C" void app_main(void)
 {
     ESP_LOGI(TAG, "=== NomadCast Starting ===");
@@ -817,6 +901,8 @@ extern "C" void app_main(void)
     battery_probe();
     bool boot_blocked = battery_is_critical();
     if (!boot_blocked) check_power_on_hold();
+    flash_store_init();
+    ota_init(); /* supervise display/touch and application startup too */
     board_power_init();
     ESP_ERROR_CHECK(usb_storage_init());
     app.panel = nomadcast_display_init(LCD_W * 20 * 2);
@@ -824,7 +910,6 @@ extern "C" void app_main(void)
 
     lvgl_display_init(app.panel);
     lvgl_tick_start();
-    flash_store_init();
     lang_init();
     if (boot_blocked) {
         /* No splash, launcher, audio, WiFi, SD mount, or alarm service on a
@@ -863,6 +948,11 @@ extern "C" void app_main(void)
 
     storage_init();
     usb_storage_set_callbacks(storage_prepare_usb, storage_resume_local);
+
+    const ota_runtime_hooks_t ota_hooks = { ota_runtime_prepare, ota_runtime_release };
+    ota_set_runtime_hooks(&ota_hooks);
+    ota_boot_ready(s_font_resource_compatible && app.touch_indev != NULL &&
+                   lv_display_get_default() != NULL && audio_player_codec_ready());
 
     main_event_loop();
 }

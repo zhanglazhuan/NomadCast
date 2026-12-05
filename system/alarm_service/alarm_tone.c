@@ -144,6 +144,8 @@ void alarm_tone_start(void)
     ESP_LOGI(TAG, "ringing (%d Hz)", TONE_FREQ);
 }
 
+bool alarm_tone_is_stopped(void) { return s_stopped; }
+
 void alarm_tone_stop(void)
 {
     s_running = false;

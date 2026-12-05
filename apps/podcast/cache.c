@@ -1,15 +1,11 @@
-/**
- * @file cache.c
- * @brief Unified podcast data cache — API responses, downloads, playback position
- *
- * Directory structure:
- *   .nomadcast/cache/              — chart.json, lookup.json, artwork/
- *   .nomadcast/downloads/          — .meta.json (local episodes)
- *   .nomadcast/playback.json       — per-episode playback position
- */
+/* Rebuildable API/artwork caches only. Durable podcast metadata belongs to
+ * podcast_store and playback_store (SQLite under MEDIA_DB_ROOT). */
 #include "cache.h"
 #include "server_config.h"
 #include <stdio.h>
+#include <inttypes.h>
+#include <limits.h>
+#include "app.h"
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -45,10 +41,10 @@ static const char *T_CACHE = "cache";
 static void artwork_cache_migrate(void);
 #endif
 
-#define CACHE_DIR      "/sdcard/.nomadcast/cache"
-#define META_FILE      "/sdcard/.nomadcast/cache/meta.json"
-#define CHART_FILE     "/sdcard/.nomadcast/cache/chart.json"
-#define LOOKUP_FILE    "/sdcard/.nomadcast/cache/lookup.json"
+#define CACHE_DIR      PODCAST_CACHE_DIR
+#define META_FILE      PODCAST_CACHE_DIR "/meta.json"
+#define CHART_FILE     PODCAST_CACHE_DIR "/chart.json"
+#define LOOKUP_FILE    PODCAST_CACHE_DIR "/lookup.json"
 
 /* ── per-type state ──────────────────────────────────────────────────────── */
 
@@ -101,15 +97,6 @@ static __attribute__((unused)) bool json_get_str(const char *json, const char *k
     }
     out[i] = '\0';
     return true;
-}
-
-static int json_get_int(const char *json, const char *key, int def) {
-    char search[64];
-    snprintf(search, sizeof(search), "\"%s\":", key);
-    const char *p = strstr(json, search);
-    if (!p) return def;
-    p += strlen(search);
-    return atoi(p);
 }
 
 static __attribute__((unused)) void json_write_str(FILE *f, const char *s) {
@@ -274,103 +261,48 @@ bool cache_chart_matches(const char *country) {
 
 /* ── Lookup KV cache ─────────────────────────────────────────────────────── */
 
-#define LOOKUP_KV_FILE "/sdcard/.nomadcast/cache/lookup_kv.json"
+#define LOOKUP_ITEMS_DIR CACHE_DIR "/lookup_items"
 
-char *cache_load_lookup_item(int cid, int *out_len) {
+char *cache_load_lookup_item(uint64_t cid, int *out_len) {
     *out_len = 0;
-    FILE *f = fopen(LOOKUP_KV_FILE, "rb");
+    char path[256];
+    snprintf(path, sizeof(path), LOOKUP_ITEMS_DIR "/%" PRIu64 ".json", cid);
+    FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > 20*1024*1024) { fclose(f); return NULL; }
-    char *buf = (char *)malloc(sz + 1);
-    if (!buf) { fclose(f); return NULL; }
-    size_t rd = fread(buf, 1, sz, f); fclose(f);
-    if (rd != (size_t)sz) { free(buf); return NULL; }
-    buf[sz] = '\0';
-
-    char key[32];
-    snprintf(key, sizeof(key), "\"%d\":{", cid);
-    char *start = strstr(buf, key);
-    if (!start) { free(buf); return NULL; }
-    start += strlen(key) - 1;
-
-    int depth = 0;
-    char *end = start;
-    bool in_str = false;
-    while (*end) {
-        if (in_str) { if (*end == '\\') end++; else if (*end == '"') in_str = false; }
-        else if (*end == '"') in_str = true;
-        else if (*end == '{') depth++;
-        else if (*end == '}') { depth--; if (depth == 0) { end++; break; } }
-        end++;
-    }
-    int item_len = (int)(end - start);
-    char *item = (char *)malloc(item_len + 1);
-    if (item) { memcpy(item, start, item_len); item[item_len] = '\0'; *out_len = item_len; }
-    free(buf);
-    return item;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long size = ftell(f); rewind(f);
+    if (size <= 0 || size > 65536) { fclose(f); return NULL; }
+    char *body = malloc((size_t)size + 1);
+    if (!body) { fclose(f); return NULL; }
+    bool ok = fread(body, 1, (size_t)size, f) == (size_t)size;
+    fclose(f); body[size] = 0;
+    cJSON *item = ok ? cJSON_Parse(body) : NULL;
+    ok = item && podcast_json_u64(item, "collectionId") == cid;
+    cJSON_Delete(item);
+    if (!ok) { free(body); return NULL; }
+    *out_len = (int)size;
+    return body;
 }
 
-bool cache_save_lookup_item(int cid, const char *data, int len) {
-    if (!data || len <= 0) return false;
-    ensure_dir(CACHE_DIR);
-
-    char *old = NULL;
-    long old_sz = 0;
-    FILE *fr = fopen(LOOKUP_KV_FILE, "rb");
-    if (fr) {
-        fseek(fr, 0, SEEK_END); old_sz = ftell(fr); fseek(fr, 0, SEEK_SET);
-        if (old_sz > 0 && old_sz < 20*1024*1024) {
-            old = (char *)malloc(old_sz + 1);
-            if (old) { fread(old, 1, old_sz, fr); old[old_sz] = '\0'; }
-        }
-        fclose(fr);
-    }
-
-    FILE *fw = fopen(LOOKUP_KV_FILE, "wb");
-    if (!fw) { free(old); return false; }
-
-    bool wrote = false;
-    if (old && old_sz > 5) {
-        char key[32]; snprintf(key, sizeof(key), "\"%d\":{", cid);
-        char *pos = strstr(old, key);
-        if (pos) {
-            int depth = 0; bool in_str = false;
-            char *p = pos + strlen(key) - 1;
-            while (*p) {
-                if (in_str) { if (*p == '\\') p++; else if (*p == '"') in_str = false; }
-                else if (*p == '"') in_str = true;
-                else if (*p == '{') depth++;
-                else if (*p == '}') { depth--; if (depth == 0) { p++; break; } }
-                p++;
-            }
-            fwrite(old, 1, pos - old, fw);
-            fwrite(data, 1, len, fw);
-            fwrite(p, 1, old_sz - (p - old), fw);
-            wrote = true;
-        }
-    }
-    if (!wrote) {
-        if (old && old_sz > 5) {
-            char *tail = old + old_sz;
-            while (tail > old && (*tail == '\n' || *tail == '\r' || *tail == ' ')) tail--;
-            if (tail > old && *tail == '}') tail--;
-            fwrite(old, 1, tail - old, fw);
-            fprintf(fw, ",\n\"%d\":", cid);
-        } else {
-            fprintf(fw, "{\n\"%d\":", cid);
-        }
-        fwrite(data, 1, len, fw);
-        fprintf(fw, "\n}\n");
-    }
-    fclose(fw);
-    free(old);
-    return true;
+bool cache_save_lookup_item(uint64_t cid, const char *data, int len) {
+    if (!cid || !data || len <= 0 || len > 65536) return false;
+    cJSON *item = cJSON_ParseWithLength(data, (size_t)len);
+    bool valid = item && podcast_json_u64(item, "collectionId") == cid;
+    cJSON_Delete(item);
+    if (!valid) return false;
+    ensure_dir(LOOKUP_ITEMS_DIR);
+    char path[256];
+    snprintf(path, sizeof(path), LOOKUP_ITEMS_DIR "/%" PRIu64 ".json", cid);
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(data, 1, (size_t)len, f) == (size_t)len;
+    if (fclose(f) != 0) ok = false;
+    return ok;
 }
 
 /* ── Artwork cache ────────────────────────────────────────────────────────── */
 
-#define ARTWORK_DIR "/sdcard/.nomadcast/cache/artwork"
+#define ARTWORK_DIR PODCAST_CACHE_DIR "/artwork"
 #define ARTWORK_VERSION 2
 
 #ifdef ESP_PLATFORM
@@ -441,20 +373,20 @@ static void artwork_cache_migrate(void) {
 }
 #endif /* ESP_PLATFORM */
 
-bool cache_artwork_exists(int collection_id) {
+bool cache_artwork_exists(uint64_t collection_id) {
     char path[256];
-    snprintf(path, sizeof(path), ARTWORK_DIR "/%d.jpg", collection_id);
+    snprintf(path, sizeof(path), ARTWORK_DIR "/%" PRIu64 ".jpg", collection_id);
     FILE *f = fopen(path, "rb");
     if (f) { fclose(f); return true; }
     return false;
 }
 
-bool cache_artwork_download(int collection_id, const char *url) {
+bool cache_artwork_download(uint64_t collection_id, const char *url) {
     if (!url || !url[0]) return false;
     if (cache_artwork_exists(collection_id)) return true;
 
     char path[256];
-    snprintf(path, sizeof(path), ARTWORK_DIR "/%d.jpg", collection_id);
+    snprintf(path, sizeof(path), ARTWORK_DIR "/%" PRIu64 ".jpg", collection_id);
     ensure_dir(ARTWORK_DIR);
 
 #ifdef ESP_PLATFORM
@@ -491,166 +423,4 @@ bool cache_artwork_download(int collection_id, const char *url) {
 #else
     return false;
 #endif
-}
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Playback position store (.nomadcast/playback.json)
- * ══════════════════════════════════════════════════════════════════════════ */
-
-#define PB_PATH      "/sdcard/.nomadcast/playback.json"
-#define PB_TMP       "/sdcard/.nomadcast/playback.tmp"
-#define MAX_PB       512
-
-static PlaybackEntry *g_pb_entries = NULL;
-static int            g_pb_count   = 0;
-static int            g_pb_cap     = 0;
-
-static int pb_find_idx(int episode_id) {
-    for (int i = 0; i < g_pb_count; i++)
-        if (g_pb_entries[i].episode_id == episode_id) return i;
-    return -1;
-}
-
-static int pb_find_or_create(int episode_id, int channel_id) {
-    int idx = pb_find_idx(episode_id);
-    if (idx >= 0) return idx;
-    if (g_pb_count >= g_pb_cap) {
-        int new_cap = g_pb_cap ? g_pb_cap * 2 : 64;
-        if (new_cap > MAX_PB) new_cap = MAX_PB;
-        if (g_pb_count >= new_cap) return -1;
-        PlaybackEntry *nb = (PlaybackEntry *)realloc(g_pb_entries,
-                                                      new_cap * sizeof(PlaybackEntry));
-        if (!nb) return -1;
-        g_pb_entries = nb; g_pb_cap = new_cap;
-    }
-    idx = g_pb_count++;
-    memset(&g_pb_entries[idx], 0, sizeof(PlaybackEntry));
-    g_pb_entries[idx].episode_id = episode_id;
-    g_pb_entries[idx].channel_id = channel_id;
-    return idx;
-}
-
-void cache_playback_init(struct PodcastApp *app) {
-    (void)app;
-    /* Reset the in-memory store before rebuilding it from disk.  This runs once
-     * per app start; the previous session's entries are already persisted to
-     * playback.json.  Without resetting g_pb_count, the fill loop below writes
-     * g_pb_entries[g_pb_count++] past the freshly calloc'd array (g_pb_count
-     * still holds the previous session's value) and corrupts the heap. */
-    if (g_pb_entries) { free(g_pb_entries); g_pb_entries = NULL; }
-    g_pb_count = 0;
-    g_pb_cap   = 0;
-    ensure_dir("/sdcard/.nomadcast/");
-
-    FILE *f = fopen(PB_PATH, "rb");
-    if (!f) { CACHE_LOGW("[CACHE] No playback.json yet\n"); return; }
-
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > 1024 * 1024) { fclose(f); return; }
-
-    char *buf = (char *)malloc(sz + 1);
-    if (!buf) { fclose(f); return; }
-    fread(buf, 1, sz, f); fclose(f); buf[sz] = '\0';
-
-    int count = 0;
-    for (const char *p = buf; (p = strstr(p, "\"eid\":")); p++) count++;
-    if (count == 0) { free(buf); return; }
-    if (count > MAX_PB) count = MAX_PB;
-
-    g_pb_entries = (PlaybackEntry *)calloc(count, sizeof(PlaybackEntry));
-    g_pb_cap = count;
-
-    char *ep = buf;
-    for (int i = 0; i < count; i++) {
-        char *obj = strstr(ep, "{\"eid\":");
-        if (!obj) break;
-        ep = obj + 1;
-        PlaybackEntry *e = &g_pb_entries[g_pb_count++];
-        e->episode_id   = json_get_int(obj, "eid", 0);
-        e->channel_id   = json_get_int(obj, "cid", 0);
-        e->position_sec = json_get_int(obj, "pos", 0);
-        e->completed    = json_get_int(obj, "done", 0) != 0;
-        e->last_updated = (int64_t)json_get_int(obj, "ts", 0);
-    }
-    free(buf);
-    CACHE_LOGI("[CACHE] Loaded %d playback entries\n", g_pb_count);
-}
-
-void cache_playback_save(void) {
-    ensure_dir("/sdcard/.nomadcast/");
-
-    FILE *f = fopen(PB_TMP, "wb");
-    if (!f) return;
-
-    fprintf(f, "{\"entries\":[");
-    for (int i = 0; i < g_pb_count; i++) {
-        PlaybackEntry *e = &g_pb_entries[i];
-        if (i > 0) fprintf(f, ",");
-        fprintf(f, "{\"eid\":%d,\"cid\":%d,\"pos\":%d,\"done\":%d,\"ts\":%lld}",
-                e->episode_id, e->channel_id, e->position_sec,
-                e->completed ? 1 : 0, (long long)e->last_updated);
-    }
-    fprintf(f, "]}");
-    fclose(f);
-    remove(PB_PATH); rename(PB_TMP, PB_PATH);
-    CACHE_LOGI("[CACHE] Saved %d playback entries\n", g_pb_count);
-}
-
-PlaybackEntry *cache_playback_get(int episode_id) {
-    int idx = pb_find_idx(episode_id);
-    return idx >= 0 ? &g_pb_entries[idx] : NULL;
-}
-
-bool cache_playback_is_completed(int episode_id) {
-    PlaybackEntry *e = cache_playback_get(episode_id);
-    return e ? e->completed : false;
-}
-
-int cache_playback_get_position(int episode_id) {
-    PlaybackEntry *e = cache_playback_get(episode_id);
-    return e ? e->position_sec : 0;
-}
-
-int cache_playback_total_sec(void) {
-    int total = 0;
-    for (int i = 0; i < g_pb_count; i++)
-        total += g_pb_entries[i].position_sec;
-    return total;
-}
-
-void cache_playback_set_position(int episode_id, int channel_id,
-                                 int position_sec, int duration_sec) {
-    int idx = pb_find_or_create(episode_id, channel_id);
-    if (idx < 0) return;
-
-    PlaybackEntry *e = &g_pb_entries[idx];
-    e->position_sec = position_sec;
-    e->channel_id   = channel_id;
-    e->last_updated = (int64_t)time(NULL);
-
-    if (duration_sec > 0 && position_sec >= (duration_sec * 9 / 10)
-        && position_sec >= 30)
-        e->completed = true;
-
-    cache_playback_save();
-}
-
-void cache_playback_mark_completed(int episode_id, int channel_id,
-                                   bool completed) {
-    int idx = pb_find_or_create(episode_id, channel_id);
-    if (idx < 0) return;
-
-    g_pb_entries[idx].completed    = completed;
-    g_pb_entries[idx].last_updated = (int64_t)time(NULL);
-    cache_playback_save();
-}
-
-int cache_playback_channel_progress_pct(int channel_id, int total_episodes) {
-    if (total_episodes <= 0) return 0;
-    int done = 0;
-    for (int i = 0; i < g_pb_count; i++)
-        if (g_pb_entries[i].channel_id == channel_id && g_pb_entries[i].completed)
-            done++;
-    if (done >= total_episodes) return 100;
-    return (done * 100) / total_episodes;
 }

@@ -1,3 +1,4 @@
+#include "../podcast_store.h"
 /**
  * @file view_local.c
  * @brief 本地页 — controller 检查 SD 卡 + 已下载内容，按状态展示
@@ -8,6 +9,8 @@
  *       有内容   → 分类 Tab + 专辑卡片
  */
 #include <stdio.h>
+#include "../ui_identity.h"
+
 #include <stdlib.h>
 #include <string.h>
 #include "view_local.h"
@@ -31,6 +34,8 @@ typedef struct {
     lv_obj_t* dropdown;
     lv_obj_t* content;
     int       active_cat;
+    int       page_index;
+    int       total_rows;
     uint32_t  build_gen;
 } LocalPageCtx;
 
@@ -61,17 +66,18 @@ static void on_card_clicked(lv_event_t* e) {
                   lv_indev_get_press_moved(indev)))
         return;
 
-    int channel_id = (int)(uintptr_t)lv_obj_get_user_data(card);
-    printf("[INF] Local card clicked, channel_id=%d\n", channel_id); fflush(stdout);
-    int* id_ptr = malloc(sizeof(int));
-    *id_ptr = channel_id;
+    podcast_key_t channel_id = podcast_ui_get_key(card);
+    printf("[INF] Local card clicked, channel_id=%s\n", channel_id.text); fflush(stdout);
+    podcast_channel_ref_t *id_ptr = malloc(sizeof(*id_ptr));
+    if (!id_ptr) return;
+    *id_ptr = (podcast_channel_ref_t){channel_id, true};
     PAGE_NAVIGATE_TO((&g_podcast_app), PAGE_LOCAL, PAGE_CHANNEL, id_ptr);
 }
 
 /* ── 左滑删除 ────────────────────────────────────────────────────────── */
 
 static lv_bottom_sheet_t *s_delete_sheet = NULL;
-static int                s_delete_channel_id = 0;
+static podcast_key_t s_delete_channel_id = PODCAST_KEY_NONE;
 
 static void on_delete_sheet_destroy(lv_event_t *e)
 {
@@ -143,7 +149,7 @@ static void on_card_swipe(lv_event_t *e)
     if (dir != LV_DIR_LEFT) return;
 
     lv_obj_t *card = lv_event_get_current_target_obj(e);
-    int channel_id = (int)(uintptr_t)lv_obj_get_user_data(card);
+    podcast_key_t channel_id = podcast_ui_get_key(card);
     const Channel *ch = podcast_model_get_channel_by_id(&g_podcast_app, channel_id);
     if (ch) show_delete_sheet(ch);
 }
@@ -191,104 +197,53 @@ static void build_hint(lv_obj_t* parent, const char* msg, bool show_network_link
     }
 }
 
-/* ── Chunked card creation (shared type with view_network.c) ──────────────── */
-
-#define CARDS_PER_TICK 2
-
-typedef struct {
-    lv_obj_t      *row;
-    const Channel **albums;
-    int             count;
-    int             card_h;
-    int             next;
-    LocalPageCtx   *owner;    /* page ctx that spawned this build */
-    uint32_t        gen;      /* generation at spawn; compared to owner->build_gen */
-    int             restore_y; /* scroll_y to restore once the last chunk is built */
-} card_build_ctx_t;
-
-static void build_card_chunk_cb(lv_timer_t *timer) {
-    card_build_ctx_t *bc = (card_build_ctx_t *)lv_timer_get_user_data(timer);
-    if (!bc || !bc->row || !lv_obj_is_valid(bc->row)) {
-        if (bc && bc->albums) free((void *)bc->albums);
-        free(bc); lv_timer_del(timer); return;
-    }
-    /* Superseded by a newer refresh_list → abort this stale build. */
-    if (bc->gen != bc->owner->build_gen) {
-        free((void *)bc->albums); free(bc); lv_timer_del(timer); return;
-    }
-    int end = bc->next + CARDS_PER_TICK;
-    if (end > bc->count) end = bc->count;
-    for (int i = bc->next; i < end; i++) {
-        lv_obj_t *card = lv_channel_card_create(bc->row, bc->albums[i]);
+static void refresh_list(LocalPageCtx *ctx, int category, int restore_y);
+static void on_local_previous(lv_event_t *event) {
+    LocalPageCtx *ctx = lv_event_get_user_data(event);
+    if (ctx && ctx->page_index > 0) { ctx->page_index--; refresh_list(ctx, ctx->active_cat, 0); }
+}
+static void on_local_next(lv_event_t *event) {
+    LocalPageCtx *ctx = lv_event_get_user_data(event);
+    if (ctx && (ctx->page_index + 1) * PODCAST_STORE_PAGE < ctx->total_rows) { ctx->page_index++; refresh_list(ctx, ctx->active_cat, 0); }
+}
+static void refresh_list(LocalPageCtx *ctx, int category, int restore_y) {
+    if (!ctx || !ctx->content || !lv_obj_is_valid(ctx->content)) return;
+    Channel *rows = calloc(PODCAST_STORE_PAGE, sizeof(*rows));
+    if (!rows) return;
+    int count = 0, total = 0;
+    if (!podcast_store_channels_page(category, ctx->page_index * PODCAST_STORE_PAGE, PODCAST_STORE_PAGE, rows, &count, &total)) { free(rows); return; }
+    ctx->total_rows = total;
+    lv_obj_clean(ctx->content);
+    lv_obj_set_flex_flow(ctx->content, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(ctx->content, CARD_PAD, 0);
+    PodcastModel *model = g_podcast_app.model;
+    free(model->local_channels); model->local_channels = rows; model->local_channel_count = count;
+    lv_obj_t *pager = lv_obj_create(ctx->content);
+    lv_obj_set_size(pager, LV_PCT(100), 32);
+    lv_obj_set_style_pad_all(pager, 0, 0);
+    lv_obj_set_flex_flow(pager, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(pager, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *previous = lv_button_create(pager);
+    lv_obj_t *label = lv_label_create(previous); lv_label_set_text(label, "<");
+    lv_obj_add_event_cb(previous, on_local_previous, LV_EVENT_CLICKED, ctx);
+    label = lv_label_create(pager); lv_label_set_text_fmt(label, "%d/%d", ctx->page_index + 1, total ? (total + PODCAST_STORE_PAGE - 1) / PODCAST_STORE_PAGE : 1);
+    lv_obj_t *next = lv_button_create(pager);
+    label = lv_label_create(next); lv_label_set_text(label, ">");
+    lv_obj_add_event_cb(next, on_local_next, LV_EVENT_CLICKED, ctx);
+    for (int i = 0; i < count; ++i) {
+        lv_obj_t *card = lv_channel_card_create(ctx->content, &rows[i]);
+        if (!card) break;
         lv_obj_add_event_cb(card, on_card_clicked, LV_EVENT_SHORT_CLICKED, NULL);
         lv_obj_add_event_cb(card, on_card_swipe, LV_EVENT_GESTURE, NULL);
     }
-    bc->next = end;
-    if (bc->next >= bc->count) {
-        if (bc->restore_y > 0) {
-            lv_obj_update_layout(bc->row);
-            lv_obj_scroll_to_y(bc->row, bc->restore_y, LV_ANIM_OFF);
-            /* 滚到位后恢复可见(构建分片期间用 opa 隐藏,见 refresh_list) */
-            lv_obj_set_style_opa(bc->row, LV_OPA_COVER, 0);
-        }
-        free((void *)bc->albums); free(bc); lv_timer_del(timer);
-    }
-}
-
-/* ---- Dropdown + card list ---- */
-static void refresh_list(LocalPageCtx* ctx, int cat, int restore_y) {
-    lv_obj_t* page = ctx->content;
-    if (!page) return;
-    lv_obj_clean(page);
-
-    int total = 0;
-    const Channel **albums = NULL;
-
-    if (cat == CAT_ALL) {
-        for (int c = 0; c < CHANNEL_CATEGORY_COUNT; c++) {
-            int n = 0;
-            const Channel **a = podcast_model_get_downloaded_channels_by_category(
-                &g_podcast_app, (channel_category_t)c, &n);
-            if (n > 0) {
-                albums = (const Channel **)realloc(albums,
-                            (total + n) * sizeof(Channel *));
-                memcpy(albums + total, a, n * sizeof(Channel *));
-                total += n;
-            }
-        }
-    } else {
-        albums = podcast_model_get_downloaded_channels_by_category(
-            &g_podcast_app, (channel_category_t)cat, &total);
-    }
-
-    lv_obj_set_style_pad_top(page, CARD_PAD, 0);
-    lv_obj_set_style_pad_left(page, 8, 0);
-    lv_obj_set_style_pad_row(page, CARD_PAD, 0);
-    lv_obj_set_style_bg_color(page, lv_color_hex(0xF5F5F5), 0);
-    lv_obj_set_flex_flow(page, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_scroll_dir(page, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLL_MOMENTUM);
-
-    if (total == 0) { free(albums); return; }
-
-    /* 恢复滚动时,构建分片期间用 opa 隐藏列表,避免"从头闪一下再跳"的过渡。
-     * 不能用 LV_OBJ_FLAG_HIDDEN:带该 flag 的对象会被跳过布局(lv_obj_pos.c),
-     * 使 lv_obj_scroll_to_y 的可滚范围被算成 0。opa 不影响布局。 */
-    lv_obj_set_style_opa(page, restore_y > 0 ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
-
-    ctx->build_gen++;
-    card_build_ctx_t *bc = (card_build_ctx_t *)calloc(1, sizeof(card_build_ctx_t));
-    bc->row = page; bc->albums = albums; bc->count = total;
-    bc->owner = ctx; bc->gen = ctx->build_gen;
-    bc->restore_y = restore_y;
-    lv_timer_create(build_card_chunk_cb, 1, bc);
+    if (restore_y > 0) lv_obj_scroll_to_y(ctx->content, restore_y, LV_ANIM_OFF);
 }
 
 static void on_dropdown_changed(lv_event_t* e) {
     LocalPageCtx* ctx = lv_event_get_user_data(e);
     uint32_t sel = lv_dropdown_get_selected(lv_event_get_current_target_obj(e));
     ctx->active_cat = (sel == 0) ? CAT_ALL : (int)(sel - 1);
+    ctx->page_index = 0;
     refresh_list(ctx, ctx->active_cat, 0);
 }
 

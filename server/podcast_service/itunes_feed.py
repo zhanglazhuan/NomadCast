@@ -141,6 +141,8 @@ def _load_full(collection_id: int, timeout: int) -> dict:
         if not audio_url:
             continue
         episodes.append({
+            "guid": ep.get("episodeGuid") or "",
+            "track_id": str(ep["trackId"]) if ep.get("trackId") else "",
             "title": ep.get("trackName", ""),
             "audio_url": audio_url,
             "published": ep.get("releaseDate", ""),

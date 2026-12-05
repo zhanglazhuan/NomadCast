@@ -24,7 +24,10 @@ set(EXTRA_COMPONENT_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/system/events
     ${CMAKE_CURRENT_SOURCE_DIR}/system/logs
     ${CMAKE_CURRENT_SOURCE_DIR}/system/ota
+    ${CMAKE_CURRENT_SOURCE_DIR}/system/sqlite
+    ${CMAKE_CURRENT_SOURCE_DIR}/system/media_db
     ${CMAKE_CURRENT_SOURCE_DIR}/system/audio_player
+    ${CMAKE_CURRENT_SOURCE_DIR}/vendor/esp-adf/components/esp-adf-libs/esp_audio_codec
     ${CMAKE_CURRENT_SOURCE_DIR}/system/wifi
     ${CMAKE_CURRENT_SOURCE_DIR}/system/monitor
     ${CMAKE_CURRENT_SOURCE_DIR}/apps/settings

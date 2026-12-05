@@ -3,6 +3,8 @@
  * @brief Search results — polls model for async backend results, shows albums + tracks
  */
 #include <stdio.h>
+#include "../ui_identity.h"
+
 #include <stdlib.h>
 #include <string.h>
 #include "view_search_results.h"
@@ -32,9 +34,10 @@ static void on_channel_clicked(lv_event_t *e) {
                   lv_indev_get_press_moved(indev)))
         return;
 
-    int channel_id = (int)(uintptr_t)lv_obj_get_user_data(card);
-    int *id_ptr = (int *)malloc(sizeof(int));
-    *id_ptr = channel_id;
+    podcast_key_t channel_id = podcast_ui_get_key(card);
+    podcast_channel_ref_t *id_ptr = malloc(sizeof(*id_ptr));
+    if (!id_ptr) return;
+    *id_ptr = (podcast_channel_ref_t){channel_id, false};
     PAGE_NAVIGATE_TO((&g_podcast_app), PAGE_SEARCH_RESULTS, PAGE_CHANNEL, id_ptr);
 }
 
@@ -85,7 +88,7 @@ static void build_results_content(lv_obj_t *parent) {
             snprintf(info, sizeof(info), "%s - %s", channel->title, channel->artist);
             lv_label_set_text(t, info);
             lv_obj_center(t);
-            lv_obj_set_user_data(card, (void *)(uintptr_t)channel->id);
+            if (!podcast_ui_set_key(card, channel->id)) { lv_obj_delete(card); return; }
             lv_obj_add_event_cb(card, on_channel_clicked, LV_EVENT_CLICKED, NULL);
         }
     }

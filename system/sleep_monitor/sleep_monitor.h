@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "lvgl.h"
 #include "esp_lcd_types.h"
 #include "driver/gpio.h"
@@ -71,6 +72,9 @@ int sleep_monitor_get_timeout(void);
  * Apps may also call this directly for custom activity sources.
  */
 void sleep_monitor_notify_activity(void);
+/* Owner-thread runtime inhibit for OTA/boot validation. Does not change the
+ * persisted timeout; blocks manual screen sleep and automatic power-off. */
+void sleep_monitor_set_inhibited(bool inhibited);
 
 /** True if the device is currently sleeping (display off, touch disabled). */
 bool sleep_monitor_is_sleeping(void);

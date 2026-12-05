@@ -9,6 +9,8 @@
 #define PODCAST_CACHE_H
 
 #include <stdbool.h>
+#include "identity.h"
+#include "storage_paths.h"
 #include <time.h>
 
 #ifdef __cplusplus
@@ -49,10 +51,10 @@ void  cache_chart_set_country(const char *country);
 bool  cache_chart_matches(const char *country);
 
 /** Load cached lookup result for a collection_id (returns NULL if not cached/expired) */
-char *cache_load_lookup_item(int collection_id, int *out_len);
+char *cache_load_lookup_item(uint64_t collection_id, int *out_len);
 
 /** Save lookup result for a collection_id to KV cache */
-bool cache_save_lookup_item(int collection_id, const char *data, int len);
+bool cache_save_lookup_item(uint64_t collection_id, const char *data, int len);
 
 /* ── Artwork cache (.nomadcast/cache/artwork/) ──────────────────────────────── */
 
@@ -62,43 +64,14 @@ bool cache_save_lookup_item(int collection_id, const char *data, int len);
  * @param url            Artwork URL (e.g. artworkUrl600 from iTunes)
  * @return true on success
  */
-bool cache_artwork_download(int collection_id, const char *url);
+bool cache_artwork_download(uint64_t collection_id, const char *url);
 
 /**
  * @brief Check if artwork exists in cache for this collection_id.
  */
-bool cache_artwork_exists(int collection_id);
-
-/* ── Playback position (.nomadcast/playback.json) ────────────────────────── */
-
-struct PodcastApp;
-
-typedef struct {
-    int     episode_id;
-    int     channel_id;
-    int     position_sec;
-    bool    completed;
-    int64_t last_updated;
-} PlaybackEntry;
-
-void cache_playback_init(struct PodcastApp *app);
-void cache_playback_save(void);
-
-PlaybackEntry *cache_playback_get(int episode_id);
-bool cache_playback_is_completed(int episode_id);
-int  cache_playback_get_position(int episode_id);
-int  cache_playback_total_sec(void);
-
-void cache_playback_set_position(int episode_id, int channel_id,
-                                 int position_sec, int duration_sec);
-void cache_playback_mark_completed(int episode_id, int channel_id,
-                                   bool completed);
-
-/** 0–100 progress for a channel card. */
-int  cache_playback_channel_progress_pct(int channel_id, int total_episodes);
+bool cache_artwork_exists(uint64_t collection_id);
 
 #ifdef __cplusplus
 }
 #endif
-
-#endif /* PODCAST_CACHE_H */
+#endif

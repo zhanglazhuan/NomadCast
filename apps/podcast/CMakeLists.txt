@@ -3,12 +3,17 @@ idf_component_register(
     SRCS
         "app.c"
         "model.c"
+        "identity.c"
+        "storage_paths.c"
+        "podcast_store.c"
+        "playback_store.c"
+        "ui_identity.c"
         "controller.c"
         "view.c"
         "backend.c"
         "http_esp.c"
         "cache.c"
-        "local_cache.c"
+        "library_store.c"
         "task_store.c"
         "mp4_remux.c"
         "subpages/view_channel.c"
@@ -25,5 +30,5 @@ idf_component_register(
         "subpages/view_tab_bar.c"
         "lv_channel_card.c"
     INCLUDE_DIRS "."
-    REQUIRES wifi lvgl app_manager launcher uilv flash_store events lang esp_http_client mbedtls audio_player fatfs sleep_monitor esp_wifi json
+    REQUIRES media_db wifi lvgl app_manager launcher uilv flash_store events lang esp_http_client mbedtls audio_player fatfs sleep_monitor esp_wifi json
 )

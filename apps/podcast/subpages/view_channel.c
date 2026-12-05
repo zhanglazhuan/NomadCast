@@ -1,3 +1,4 @@
+#include "../podcast_store.h"
 /**
  * @file view_album.c
  * @brief Channel detail page — async track loading via RSS feed
@@ -5,6 +6,8 @@
  * Shows album info immediately, polls for tracks loaded from backend RSS parse.
  */
 #include <stdio.h>
+#include "../ui_identity.h"
+
 #include <stdlib.h>
 #include <string.h>
 #include "esp_heap_caps.h"
@@ -13,7 +16,7 @@
 #include "../app.h"
 #include "../model.h"
 #include "../controller.h"
-#include "../local_cache.h"
+#include "../library_store.h"
 #include "../hal.h"
 #include "view_player.h"
 #include "lv_page.h"
@@ -23,10 +26,6 @@
 
 extern PodcastApp g_podcast_app;
 extern const lv_image_dsc_t ic_info;
-
-/* Stable episode id = channel_id * this + global episode index.
- * Must exceed the max episodes per channel (100+ pages → 1000+ episodes). */
-#define EPISODE_ID_PER_CHANNEL 100000
 
 /* Local episode list sort modes. 默认正序 = network feed order (default). */
 typedef enum {
@@ -45,13 +44,15 @@ typedef struct {
     lv_obj_t  *list_container;
     lv_obj_t  *loading_label;
     lv_timer_t *poll_timer;
-    int        channel_id;
+    podcast_key_t channel_id;
     int        cur_page;         /* 0-indexed current page */
     int        total_pages;
     lv_obj_t  *page_label;      /* "Page 1/3" label in header */
     lv_obj_t  *prev_btn;
     lv_obj_t  *next_btn;
     bool       is_local;        /* true when listing a downloaded (Local) channel */
+    podcast_store_cursor_t local_cursor;
+    bool local_previous;
     int        sort_mode;       /* local_sort_mode_t — local list ordering */
     lv_bottom_sheet_t *sort_sheet;      /* Sort-options popup */
     lv_bottom_sheet_t *confirm_sheet;   /* Delete-confirmation popup */
@@ -113,9 +114,9 @@ static void on_track_clicked(lv_event_t *e) {
                   lv_indev_get_press_moved(indev)))
         return;
 
-    int track_id = (int)(uintptr_t)lv_obj_get_user_data(row);
+    podcast_key_t track_id = podcast_ui_get_key(row);
 
-    /* Downloaded episode → play directly. */
+    /* Local assets and direct network streams both open the player. */
     if (podcast_controller_episode_playable(&g_podcast_app, track_id)) {
         player_open_arg_t *arg = malloc(sizeof(player_open_arg_t));
         if (!arg) return;
@@ -125,14 +126,12 @@ static void on_track_clicked(lv_event_t *e) {
         return;
     }
 
-    /* Un-downloaded M4A can't stream (server transcode is disabled). Instead of
-     * jumping to the player, toggle this row's checkbox so it can be queued for
-     * download via the bottom "Download" action. */
+    /* A row without a usable media source remains selectable for download. */
     if (!ctx) return;
     for (int i = 0; i < ctx->episode_count; i++) {
         if (!ctx->track_cbs[i]) continue;   /* downloaded — not selectable */
         lv_obj_t *r = lv_obj_get_parent(ctx->track_cbs[i]);
-        if ((int)(uintptr_t)lv_obj_get_user_data(r) != track_id) continue;
+        if (!podcast_key_equal(podcast_ui_get_key(r), track_id)) continue;
         bool checked = !ctx->track_checked[i];
         ctx->track_checked[i] = checked;
         if (checked) lv_obj_add_state(ctx->track_cbs[i], LV_STATE_CHECKED);
@@ -151,7 +150,7 @@ static lv_obj_t *create_track_row(lv_obj_t *parent, const Episode *track, int in
     lv_obj_set_style_pad_all(row, 0, 0);
     lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_clip_corner(row, true, 0);
-    lv_obj_set_user_data(row, (void *)(uintptr_t)track->id);
+    if (!podcast_ui_set_key(row, track->id)) { lv_obj_delete(row); return NULL; }
     lv_obj_add_event_cb(row, on_track_clicked, LV_EVENT_CLICKED, ctx);
 
     /* In a NETWORK channel, an already-downloaded episode shows a green check
@@ -212,6 +211,7 @@ static lv_obj_t *create_track_row(lv_obj_t *parent, const Episode *track, int in
 }
 
 static void render_page(ChannelPageCtx *ctx);
+static void render_local_list(ChannelPageCtx *ctx);
 static void show_loading_and_poll(ChannelPageCtx *ctx);
 static void page_poll_cb(lv_timer_t *timer);
 
@@ -219,6 +219,12 @@ static void on_prev_page(lv_event_t *e) {
     ChannelPageCtx *ctx = (ChannelPageCtx *)lv_event_get_user_data(e);
     if (ctx && ctx->cur_page > 0) {
         ctx->cur_page--;
+        if (ctx->is_local) {
+            const Episode *edge = podcast_model_get_current_channel_episode(&g_podcast_app, 0);
+            if (edge) ctx->local_cursor = (podcast_store_cursor_t){edge->storage_order, edge->id, true};
+            ctx->local_previous = true;
+            render_local_list(ctx); return;
+        }
         controller_rss_reparse(ctx->cur_page * EPISODES_PER_PAGE, EPISODES_PER_PAGE);
         show_loading_and_poll(ctx);
     }
@@ -227,6 +233,12 @@ static void on_next_page(lv_event_t *e) {
     ChannelPageCtx *ctx = (ChannelPageCtx *)lv_event_get_user_data(e);
     if (ctx && ctx->cur_page < ctx->total_pages - 1) {
         ctx->cur_page++;
+        if (ctx->is_local) {
+            const Episode *edge = podcast_model_get_current_channel_episode(&g_podcast_app, ctx->episode_count - 1);
+            if (edge) ctx->local_cursor = (podcast_store_cursor_t){edge->storage_order, edge->id, true};
+            ctx->local_previous = false;
+            render_local_list(ctx); return;
+        }
         controller_rss_reparse(ctx->cur_page * EPISODES_PER_PAGE, EPISODES_PER_PAGE);
         show_loading_and_poll(ctx);
     }
@@ -252,13 +264,14 @@ static void render_page(ChannelPageCtx *ctx) {
     int n = rss->episode_count;
     int start = ctx->cur_page * EPISODES_PER_PAGE;
 
-    /* Import this page with stable ids (channel_id * base + global index). */
+    /* Identity comes from channel + full GUID/URL, independent of page order. */
     Episode *tracks = (Episode *)heap_caps_calloc(n, sizeof(Episode), MALLOC_CAP_SPIRAM);
     if (!tracks) { printf("[ERR] calloc tracks failed\n"); return; }
     for (int i = 0; i < n; i++) {
         Episode *t = &tracks[i];
         rss_episode_t *re = &rss->episodes[i];
-        t->id         = ctx->channel_id * EPISODE_ID_PER_CHANNEL + (start + i);
+        t->id         = re->id;
+        t->collection_id = podcast_model_get_channel_by_id(app, ctx->channel_id)->collection_id;
         t->channel_id = ctx->channel_id;
         strncpy(t->title, re->title, sizeof(t->title) - 1);
         strncpy(t->audio_url, re->audio_url, sizeof(t->audio_url) - 1);
@@ -268,6 +281,7 @@ static void render_page(ChannelPageCtx *ctx) {
             t->duration_sec = colon ? atoi(re->duration) * 60 + atoi(colon + 1) : atoi(re->duration);
         }
     }
+    podcast_store_episodes(tracks, n);
     podcast_model_set_current_channel(app,
         podcast_model_get_channel_by_id(app, ctx->channel_id),
         tracks, n);
@@ -331,7 +345,7 @@ static void page_poll_cb(lv_timer_t *timer) {
     }
 
     if (!g_rss_done()) return;
-    if (g_rss_channel_id() != ctx->channel_id) return;
+    if (!podcast_key_equal(g_rss_channel_id(), ctx->channel_id)) return;
 
     lv_timer_del(timer); ctx->poll_timer = NULL;
     if (ctx->loading_label) { lv_obj_del(ctx->loading_label); ctx->loading_label = NULL; }
@@ -366,14 +380,14 @@ static void on_download_clicked(lv_event_t *e) {
         return;
     }
 
-    int cid = ctx->channel_id;
+    podcast_key_t cid = ctx->channel_id;
     const Channel *ch = podcast_model_get_channel_by_id(&g_podcast_app, cid);
     const char *ch_name = ch ? ch->title : tr(STR_UNKNOWN);
     int submitted = 0;
     for (int i = 0; i < ctx->episode_count; i++) {
         if (!ctx->track_checked[i] || !ctx->track_cbs[i]) continue;
         lv_obj_t *row = lv_obj_get_parent(ctx->track_cbs[i]);
-        int eid = (int)(uintptr_t)lv_obj_get_user_data(row);
+        podcast_key_t eid = podcast_ui_get_key(row);
         const Episode *ep = podcast_model_get_episode_by_id(&g_podcast_app, eid);
         if (ep && ep->audio_url[0]) {
             podcast_controller_download_episode_ex2(&g_podcast_app, ep->audio_url, ep->title, ch_name, cid, eid, ep->duration_sec, ch->collection_id, ep->pub_date);
@@ -396,23 +410,16 @@ static void on_play_selected_clicked(lv_event_t *e) {
         if (ctx->track_checked[i]) n++;
     if (n == 0) return;
 
-    /* Network channel: checked episodes are un-downloaded M4A (downloaded ones
-     * show a green check and aren't selectable) — they can't stream, so hint
-     * instead of jumping to the player. */
-    if (!ctx->is_local) {
-        lv_toast_show(tr(STR_M4A_NEED_DOWNLOAD), 2000);
-        return;
-    }
-
-    int *ids = (int *)malloc(sizeof(int) * n);
+    podcast_key_t *ids = malloc(sizeof(*ids) * n);
+    if (!ids) return;
     if (!ids) return;
     int wi = 0;
     for (int i = 0; i < ctx->episode_count; i++) {
         if (!ctx->track_checked[i] || !ctx->track_cbs[i]) continue;
         lv_obj_t *row = lv_obj_get_parent(ctx->track_cbs[i]);
-        ids[wi++] = (int)(uintptr_t)lv_obj_get_user_data(row);
+        ids[wi++] = podcast_ui_get_key(row);
     }
-    podcast_model_set_queue(&g_podcast_app, ids, n);
+    if(!podcast_model_set_queue(&g_podcast_app,ids,n)){free(ids);return;}
     player_open_arg_t *arg = malloc(sizeof(player_open_arg_t));
     if (!arg) { free(ids); return; }
     memset(arg, 0, sizeof(*arg));
@@ -457,20 +464,21 @@ static void on_delete_confirm(lv_event_t *e) {
     /* Re-collect checked episode ids — checkbox state is still valid. */
     int n = count_checked(ctx);
     if (n <= 0) return;
-    int cid = ctx->channel_id;
+    podcast_key_t cid = ctx->channel_id;
 
     for (int i = 0; i < ctx->episode_count; i++) {
         if (!ctx->track_checked[i] || !ctx->track_cbs[i]) continue;
         lv_obj_t *row = lv_obj_get_parent(ctx->track_cbs[i]);
-        int eid = (int)(uintptr_t)lv_obj_get_user_data(row);
+        podcast_key_t eid = podcast_ui_get_key(row);
         podcast_controller_delete_episode_local(&g_podcast_app, eid);
     }
 
     /* Refresh the view. If the channel still has episodes, rebuild its episode
      * list; if every episode was deleted the channel is gone — go back to Local. */
-    if (podcast_model_get_channel_by_id(&g_podcast_app, cid)) {
-        int *id_ptr = malloc(sizeof(int));
-        *id_ptr = cid;
+    if (podcast_model_get_channel_for_view(&g_podcast_app, cid, true)) {
+        podcast_channel_ref_t *id_ptr = malloc(sizeof(*id_ptr));
+        if (!id_ptr) return;
+        *id_ptr = (podcast_channel_ref_t){cid, true};
         page_navigator_navigate_to(&g_podcast_app.view->page_nav, &g_podcast_app,
                                    PAGE_CHANNEL, id_ptr);
     } else {
@@ -493,7 +501,7 @@ static void on_delete_selected_clicked(lv_event_t *e) {
         for (int i = 0; i < ctx->episode_count; i++) {
             if (!ctx->track_checked[i] || !ctx->track_cbs[i]) continue;
             lv_obj_t *row = lv_obj_get_parent(ctx->track_cbs[i]);
-            int eid = (int)(uintptr_t)lv_obj_get_user_data(row);
+            podcast_key_t eid = podcast_ui_get_key(row);
             const Episode *ep = podcast_model_get_episode_by_id(&g_podcast_app, eid);
             title = ep ? ep->title : NULL;
             break;
@@ -592,217 +600,29 @@ static void on_info_clicked(lv_event_t *e) {
     }
 }
 
-/* Parse an RFC 2822 date ("Wed, 25 Nov 2026 23:00:00 GMT") into a Unix epoch
- * (UTC). strptime isn't reliably present in ESP-IDF's newlib, so parse by hand.
- * Returns -1 on any parse failure — callers treat -1 as "no date". */
-static long long rfc2822_to_epoch(const char *s) {
-    if (!s || !s[0]) return -1;
-    const char *p = s;
-    if (p[3] == ',') p += 5;              /* skip the decorative "Www, " */
-    while (*p == ' ') p++;
-
-    int day = 0, year = 0, hour = 0, min = 0, sec = 0;
-    char mon[8] = {0};
-    if (sscanf(p, "%d %7s %d %d:%d:%d", &day, mon, &year, &hour, &min, &sec) < 6)
-        return -1;
-
-    static const char *const MONTHS[] =
-        {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
-    int m = 0;
-    for (int i = 0; i < 12; i++)
-        if (strncasecmp(mon, MONTHS[i], 3) == 0) { m = i + 1; break; }
-    if (m < 1 || m > 12 || day < 1 || day > 31 || year < 1970)
-        return -1;
-
-    /* Days since civil (Howard Hinnant's algorithm), valid for 1970..2199. */
-    long y = year, mm = m, d = day;
-    y -= (mm <= 2);
-    long era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400);
-    unsigned doy = (153u * (unsigned)(mm + (mm > 2 ? -3 : 9)) + 2u) / 5u + (unsigned)d - 1u;
-    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-    long long days = (long long)era * 146097LL + (long long)doe - 719468LL;
-
-    return days * 86400LL + (long long)hour * 3600LL + (long long)min * 60LL + sec;
-}
-
-/* Feed index of an episode — the low digits of its episode id
- * (id = channel_id * EPISODE_ID_PER_CHANNEL + feed_index). Only a deterministic
- * tie-break for same-date / no-date pairs; the primary sort key is pub_date. */
-static int local_feed_index(const Episode *e) {
-    return e->id % EPISODE_ID_PER_CHANNEL;
-}
-
-/* Ordering comparator for the local episode list. Returns >0 when `a` should
- * sort AFTER `b`.
- *
- * 默认正序 (SORT_ASC) mirrors the NETWORK episode list, which is newest-first
- * — i.e. published date DESCENDING. 默认反序 (SORT_DESC) is the reverse. The
- * key is the published date parsed to an epoch: NOT strcmp on the raw RFC 2822
- * string (its leading day-of-week abbrev breaks lexicographic order) and NOT
- * `id % 100000` (the download-time feed position, which drifts as a daily feed
- * grows). Same-date or no-date pairs fall back to the feed index so the order
- * stays deterministic. */
-static int local_sort_cmp_before(const Episode *a, const Episode *b, int mode) {
-    int r = 0;
-    switch (mode) {
-        case SORT_NEWEST:
-            if (a->downloaded_at != b->downloaded_at)
-                r = (a->downloaded_at < b->downloaded_at) ? 1 : -1;
-            break;
-        case SORT_OLDEST:
-            if (a->downloaded_at != b->downloaded_at)
-                r = (a->downloaded_at > b->downloaded_at) ? 1 : -1;
-            break;
-        case SORT_ASC:
-        case SORT_DESC:
-        default: {
-            long long ta = rfc2822_to_epoch(a->pub_date);
-            long long tb = rfc2822_to_epoch(b->pub_date);
-            if (ta != tb) {
-                r = (mode == SORT_ASC) ? ((ta > tb) ? -1 : 1)   /* newest first */
-                                       : ((ta < tb) ? -1 : 1);  /* oldest first */
-            } else {
-                int fa = local_feed_index(a);
-                int fb = local_feed_index(b);
-                if (fa != fb)
-                    r = (mode == SORT_ASC) ? ((fa < fb) ? -1 : 1)
-                                           : ((fa > fb) ? 1 : -1);
-            }
-            break;
-        }
-    }
-    if (r == 0 && a->id != b->id) r = (a->id > b->id) ? 1 : -1;  /* deterministic tie-break */
-    return r;
-}
-
-/* Rebuild the local (downloaded) episode rows for this channel, ordered by the
- * current sort mode. Clears the list container and re-fills it. */
+/* Local rows are a 20-row SQL keyset page. No global Episode array, title
+ * matching, filename migration, or per-channel insertion sort. */
 static void render_local_list(ChannelPageCtx *ctx) {
     if (!ctx || !lv_obj_is_valid(ctx->list_container)) return;
-    PodcastApp *app = &g_podcast_app;
-    PodcastModel *m = app->model;
-    lv_obj_t *list = ctx->list_container;
-
-    free(ctx->track_checked); ctx->track_checked = NULL;
-    free(ctx->track_cbs);     ctx->track_cbs = NULL;
-    ctx->episode_count = 0;
-    lv_obj_clean(list);
-
-    int n = 0;
-    for (int i = 0; i < m->local_episode_count; i++)
-        if (m->local_episodes[i].channel_id == ctx->channel_id) n++;
-    if (n <= 0) return;
-
-    int *idx = (int *)malloc(n * sizeof(int));
-    if (!idx) return;
-    int wi = 0;
-    for (int i = 0; i < m->local_episode_count; i++)
-        if (m->local_episodes[i].channel_id == ctx->channel_id) idx[wi++] = i;
-
-    /* Insertion sort on indices — per-channel episode counts are small. */
-    for (int a = 1; a < n; a++) {
-        int key = idx[a];
-        int b = a - 1;
-        while (b >= 0 && local_sort_cmp_before(&m->local_episodes[idx[b]],
-                                               &m->local_episodes[key],
-                                               ctx->sort_mode) > 0) {
-            idx[b + 1] = idx[b];
-            b--;
-        }
-        idx[b + 1] = key;
-    }
-
-    ctx->track_checked = (bool *)calloc(n, sizeof(bool));
-    ctx->track_cbs     = (lv_obj_t **)calloc(n, sizeof(lv_obj_t *));
-    for (int i = 0; i < n; i++)
-        create_track_row(list, &m->local_episodes[idx[i]], i, i + 1, ctx);
-    ctx->episode_count = n;
-    free(idx);
-}
-
-/* ── Local pub_date backfill (recover network episode order) ──
- * 默认正序/默认反序 sort by the persisted published date. Episodes downloaded
- * before that field existed, or recovered as orphans (filename-hash id), have an
- * empty pub_date and so fall back to `id % 100000` — which is wrong for orphans.
- * When the local page opens, we fetch this channel's feed and title-match each
- * empty-pub_date episode to recover its real published date, persist it, and
- * re-render. Best-effort: page 0 only (the newest EPISODES_PER_PAGE), offline
- * leaves the fallback order in place. */
-
-/* Normalize a title the same way the on-SD filename is derived (the downloader
- * sanitizes \ / : * ? " < > | to '_'), so a recovered orphan whose title came
- * from a filename still matches the raw feed title. */
-static void sanitize_filename_chars(const char *s, char *out, int sz) {
-    int i = 0;
-    for (; s && *s && i < sz - 1; s++)
-        out[i++] = strchr("\\/:*?\"<>|", *s) ? '_' : *s;
-    out[i] = '\0';
-}
-
-static bool title_matches(const char *a, const char *b) {
-    if (!a || !b || !a[0] || !b[0]) return false;
-    if (strcmp(a, b) == 0) return true;
-    char sa[512], sb[512];
-    sanitize_filename_chars(a, sa, sizeof(sa));
-    sanitize_filename_chars(b, sb, sizeof(sb));
-    return strcmp(sa, sb) == 0;
-}
-
-static void backfill_local_pub_dates(ChannelPageCtx *ctx, rss_feed_t *rss) {
-    if (!ctx || !rss || rss->episode_count <= 0) return;
-    PodcastApp *app = &g_podcast_app;
-    PodcastModel *m = app->model;
-
-    bool changed = false;
-    for (int i = 0; i < m->local_episode_count; i++) {
-        Episode *e = &m->local_episodes[i];
-        if (e->channel_id != ctx->channel_id) continue;
-        if (e->pub_date[0]) continue;   /* already has a date */
-        for (int j = 0; j < rss->episode_count; j++) {
-            rss_episode_t *re = &rss->episodes[j];
-            if (re->pub_date[0] && title_matches(e->title, re->title)) {
-                cache_local_update_pub_date(app, e->id, re->pub_date);
-                changed = true;
-                break;
-            }
-        }
-    }
-    if (changed) render_local_list(ctx);
-}
-
-static void local_backfill_poll_cb(lv_timer_t *timer) {
-    ChannelPageCtx *ctx = (ChannelPageCtx *)lv_timer_get_user_data(timer);
-    if (!ctx || !lv_obj_is_valid(ctx->list_container)) {
-        lv_timer_del(timer); ctx->poll_timer = NULL; return;
-    }
-
-    if (!g_rss_done()) return;
-    if (g_rss_channel_id() != ctx->channel_id) return;
-
-    lv_timer_del(timer); ctx->poll_timer = NULL;
-    if (g_rss_ok() && g_rss_result() && g_rss_result()->episode_count > 0)
-        backfill_local_pub_dates(ctx, g_rss_result());
-}
-
-/* Trigger a background feed fetch + backfill if any of this channel's episodes
- * still lacks a published date. No-op when every episode already has one (the
- * common case after the pub_date field was introduced). */
-static void local_backfill_if_needed(ChannelPageCtx *ctx) {
-    if (!ctx || !ctx->is_local) return;
-    PodcastModel *m = g_podcast_app.model;
-
-    bool missing = false;
-    for (int i = 0; i < m->local_episode_count; i++)
-        if (m->local_episodes[i].channel_id == ctx->channel_id &&
-            !m->local_episodes[i].pub_date[0]) { missing = true; break; }
-    if (!missing) return;
-
-    /* Reuse the same async RSS singleton as the network page; the poll callback
-     * only acts once g_rss_channel_id() matches this channel. */
-    podcast_controller_fetch_channel_episodes(&g_podcast_app, ctx->channel_id);
-    if (ctx->poll_timer) lv_timer_del(ctx->poll_timer);
-    ctx->poll_timer = lv_timer_create(local_backfill_poll_cb, 300, ctx);
+    Episode *rows = calloc(PODCAST_STORE_PAGE, sizeof(*rows));
+    if (!rows) return;
+    int count = 0, total = 0;
+    if (!podcast_store_local_page(ctx->channel_id, ctx->sort_mode, &ctx->local_cursor, ctx->local_previous, rows, &count, &total)) { free(rows); return; }
+    free(ctx->track_checked); free(ctx->track_cbs);
+    ctx->track_checked = calloc((size_t)(count ? count : 1), sizeof(bool));
+    ctx->track_cbs = calloc((size_t)(count ? count : 1), sizeof(lv_obj_t *));
+    if (!ctx->track_checked || !ctx->track_cbs) { free(rows); return; }
+    ctx->episode_count = count;
+    ctx->total_pages = (total + PODCAST_STORE_PAGE - 1) / PODCAST_STORE_PAGE;
+    if (ctx->total_pages < 1) ctx->total_pages = 1;
+    lv_obj_clean(ctx->list_container);
+    const Channel *channel = podcast_model_get_current_channel(&g_podcast_app);
+    podcast_model_set_current_channel(&g_podcast_app, channel, rows, count);
+    g_podcast_app.model->current_channel_total_episodes = total;
+    for (int i = 0; i < count; ++i) create_track_row(ctx->list_container, &rows[i], i, ctx->cur_page * PODCAST_STORE_PAGE + i + 1, ctx);
+    if (ctx->page_label) lv_label_set_text_fmt(ctx->page_label, "%d/%d", ctx->cur_page + 1, ctx->total_pages);
+    if (ctx->sel_label) lv_label_set_text(ctx->sel_label, "0");
+    if (ctx->action_bar) lv_obj_add_flag(ctx->action_bar, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* Sort-options popup — replaces the channel-info "i" button on local channels. */
@@ -819,6 +639,9 @@ static void on_sort_option_clicked(lv_event_t *e) {
     if (!ctx) return;
     if (ctx->sort_sheet) { lv_bottom_sheet_close(ctx->sort_sheet); ctx->sort_sheet = NULL; }
     ctx->sort_mode = mode;
+    ctx->cur_page = 0;
+    ctx->local_cursor.valid = false;
+    ctx->local_previous = false;
     render_local_list(ctx);
 }
 
@@ -867,7 +690,7 @@ static void on_sort_clicked(lv_event_t *e) {
 /* ── Bottom action bar (选中数 | spacer | Download | Play) ──
  * 浮动吸底图层：挂在 page.screen 上、FLOATING 浮动、吸底对齐，浮在列表之上。
  * (与 view_download_task.c 的 build_action_bar 结构保持一致。) */
-static lv_obj_t *build_action_bar(lv_obj_t *parent, ChannelPageCtx *ctx, int channel_id) {
+static lv_obj_t *build_action_bar(lv_obj_t *parent, ChannelPageCtx *ctx, podcast_key_t channel_id) {
     lv_obj_t *bar = lv_obj_create(parent);
     lv_obj_set_size(bar, LV_PCT(100), 40);
     lv_obj_set_style_border_width(bar, 0, 0);
@@ -938,28 +761,35 @@ static void channel_ctx_cleanup(lv_event_t *e) {
 }
 
 static lv_obj_t *build_channel_page(struct PodcastApp *app, void *user_data) {
-    int channel_id = 0;
+    podcast_key_t channel_id = PODCAST_KEY_NONE;
+    bool local_view = false;
     if (user_data) {
-        channel_id = *(int *)user_data;
+        podcast_channel_ref_t *ref = user_data;
+        channel_id = ref->channel_id;
+        local_view = ref->local_view;
         free(user_data);
     } else {
-        /* Popping back from player/sub-page — restore from current channel.
-         * Local channel pages do not populate current_channel, so recover the
-         * owning channel from the episode that was just selected instead. */
+        /* Popping back restores both the identity and the local/remote intent
+         * from the owned current-channel snapshot. */
         const Channel *ch = podcast_model_get_current_channel(app);
         if (ch) {
             channel_id = ch->id;
+            local_view = ch->downloaded;
         } else {
-            int episode_id = podcast_model_get_current_episode_id(app);
+            podcast_key_t episode_id = podcast_model_get_current_episode_id(app);
             const Episode *episode = podcast_model_get_episode_by_id(app, episode_id);
             if (episode) channel_id = episode->channel_id;
         }
     }
 
-    const Channel *channel = podcast_model_get_channel_by_id(app, channel_id);
+    const Channel *channel = podcast_model_get_channel_for_view(app, channel_id, local_view);
+    if (channel) {
+        podcast_model_set_current_channel(app, channel, NULL, 0);
+        channel = podcast_model_get_current_channel(app);
+    }
 
     /* Network channel → fetch RSS */
-    if (channel && !channel->downloaded)
+    if (channel && !local_view)
         podcast_controller_fetch_channel_episodes(app, channel_id);
     if (!channel) {
         Page page = lv_page_create(NULL, true, page_navigator_navigate_back, &app->view->page_nav);
@@ -975,7 +805,7 @@ static lv_obj_t *build_channel_page(struct PodcastApp *app, void *user_data) {
     ctx->channel_id = channel_id;
     ctx->cur_page = 0;
     ctx->total_pages = 1;
-    ctx->is_local = (channel && channel->downloaded);
+    ctx->is_local = local_view;
     s_active_channel_page = ctx;
     lv_obj_add_event_cb(page.screen, channel_ctx_cleanup, LV_EVENT_DELETE, ctx);
 
@@ -1080,10 +910,9 @@ static lv_obj_t *build_channel_page(struct PodcastApp *app, void *user_data) {
     build_action_bar(page.screen, ctx, channel_id);
 
     /* ── Build episode list ── */
-    if (channel && channel->downloaded) {
+    if (local_view) {
         ctx->sort_mode = SORT_ASC;   /* default: 默认正序 = network feed order */
         render_local_list(ctx);
-        local_backfill_if_needed(ctx);   /* recover pub_date for legacy/orphan episodes */
     } else {
         /* Network channel — async fetch page 0 (already triggered above), then
          * show loading and poll for the result. */

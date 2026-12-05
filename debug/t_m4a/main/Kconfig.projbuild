@@ -1,0 +1,25 @@
+menu "HTTP M4A test"
+    config M4A_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+    config M4A_WIFI_PASSWORD
+        string "WiFi password"
+        default ""
+    config M4A_URL
+        string "HTTP(S) M4A URL"
+        default "http://192.168.1.100:8000/front.m4a"
+    config M4A_HTTP_RANGE
+        bool "Provide seek callback using HTTP Range"
+        default y
+        help
+            Reject nonzero seeks unless the server returns a matching 206
+            Content-Range. Disable to test strictly sequential HTTP input.
+    config M4A_VOLUME_PERCENT
+        int "PCM volume percent"
+        range 0 100
+        default 25
+    config M4A_MAX_SECONDS
+        int "Stop after this many wall-clock seconds (0 = play to EOS)"
+        range 0 86400
+        default 60
+endmenu
