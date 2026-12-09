@@ -1,9 +1,14 @@
 /* SQLite assumes release assertions do not evaluate their operands.
- * ESP-IDF can evaluate NDEBUG assertions; scope the override to this TU. */
+ * ESP-IDF's <assert.h> evaluates the operand even under NDEBUG
+ * (assert(x) -> ((void)(x))), which forces SQLite to compile references to
+ * SQLITE_DEBUG-only fields and variables and fails the build. Scope a
+ * standard, non-evaluating NDEBUG assert() to this TU before the amalgamation
+ * pulls in <assert.h>; its #pragma once keeps this override in effect. */
 #include "sdkconfig.h"
-#undef CONFIG_COMPILER_ASSERT_NDEBUG_EVALUATE
-#define CONFIG_COMPILER_ASSERT_NDEBUG_EVALUATE 0
 #ifndef NDEBUG
 #define NDEBUG 1
 #endif
+#include <assert.h>
+#undef assert
+#define assert(X) ((void)0)
 #include "sqlite3.c"

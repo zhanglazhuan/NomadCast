@@ -218,18 +218,23 @@ static void refresh_list(LocalPageCtx *ctx, int category, int restore_y) {
     lv_obj_set_style_pad_row(ctx->content, CARD_PAD, 0);
     PodcastModel *model = g_podcast_app.model;
     free(model->local_channels); model->local_channels = rows; model->local_channel_count = count;
-    lv_obj_t *pager = lv_obj_create(ctx->content);
-    lv_obj_set_size(pager, LV_PCT(100), 32);
-    lv_obj_set_style_pad_all(pager, 0, 0);
-    lv_obj_set_flex_flow(pager, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(pager, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_t *previous = lv_button_create(pager);
-    lv_obj_t *label = lv_label_create(previous); lv_label_set_text(label, "<");
-    lv_obj_add_event_cb(previous, on_local_previous, LV_EVENT_CLICKED, ctx);
-    label = lv_label_create(pager); lv_label_set_text_fmt(label, "%d/%d", ctx->page_index + 1, total ? (total + PODCAST_STORE_PAGE - 1) / PODCAST_STORE_PAGE : 1);
-    lv_obj_t *next = lv_button_create(pager);
-    label = lv_label_create(next); lv_label_set_text(label, ">");
-    lv_obj_add_event_cb(next, on_local_next, LV_EVENT_CLICKED, ctx);
+    /* Only show the "< 1/1 >" pager when the local library actually spans
+     * multiple pages — a single page of channels renders a pointless "1/1"
+     * bar that clutters the list header. */
+    if (total > PODCAST_STORE_PAGE) {
+        lv_obj_t *pager = lv_obj_create(ctx->content);
+        lv_obj_set_size(pager, LV_PCT(100), 32);
+        lv_obj_set_style_pad_all(pager, 0, 0);
+        lv_obj_set_flex_flow(pager, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(pager, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_t *previous = lv_button_create(pager);
+        lv_obj_t *label = lv_label_create(previous); lv_label_set_text(label, "<");
+        lv_obj_add_event_cb(previous, on_local_previous, LV_EVENT_CLICKED, ctx);
+        label = lv_label_create(pager); lv_label_set_text_fmt(label, "%d/%d", ctx->page_index + 1, (total + PODCAST_STORE_PAGE - 1) / PODCAST_STORE_PAGE);
+        lv_obj_t *next = lv_button_create(pager);
+        label = lv_label_create(next); lv_label_set_text(label, ">");
+        lv_obj_add_event_cb(next, on_local_next, LV_EVENT_CLICKED, ctx);
+    }
     for (int i = 0; i < count; ++i) {
         lv_obj_t *card = lv_channel_card_create(ctx->content, &rows[i]);
         if (!card) break;

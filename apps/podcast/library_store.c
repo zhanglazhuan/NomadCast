@@ -188,6 +188,8 @@ bool library_init(PodcastApp *app) {
         return false;
     int count = 0, total = 0;
     bool ok = podcast_store_channels_page(-1, 0, PODCAST_STORE_PAGE, channels, &count, &total);
+    printf("[library] init: local_channels=%d total=%d needs_rescan=%d\n", count, total,
+           media_db_needs_rescan() ? 1 : 0);
     if (ok) {
         free(app->model->local_channels);
         app->model->local_channels = channels;

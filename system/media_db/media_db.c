@@ -29,6 +29,26 @@ typedef struct {
 } media_db_ctx_t;
 static media_db_ctx_t s_media_db_ctx;
 
+#define MEDIA_DB_RESUME_HOOKS 4
+static media_db_resume_hook_t s_resume_hooks[MEDIA_DB_RESUME_HOOKS];
+void media_db_add_resume_hook(media_db_resume_hook_t hook) {
+    if (!hook)
+        return;
+    for (unsigned i = 0; i < MEDIA_DB_RESUME_HOOKS; i++) {
+        if (s_resume_hooks[i] == hook)
+            return;
+        if (!s_resume_hooks[i]) {
+            s_resume_hooks[i] = hook;
+            return;
+        }
+    }
+}
+static void run_resume_hooks(void) {
+    for (unsigned i = 0; i < MEDIA_DB_RESUME_HOOKS; i++)
+        if (s_resume_hooks[i])
+            s_resume_hooks[i]();
+}
+
 bool media_db_prepare_dir(const char *path) {
     char copy[512];
     if (!path || !path[0] || strlen(path) >= sizeof(copy))
@@ -142,7 +162,7 @@ static const char *s_media_schema =
     "recent_count=recent_count+1 WHERE id=1;END;"
     "CREATE TRIGGER resume_delete AFTER DELETE ON audio_resume BEGIN UPDATE statistics SET "
     "recent_count=recent_count-1 WHERE id=1;END;"
-    "PRAGMA application_id=0x4e434442;PRAGMA user_version=1;";
+    "PRAGMA application_id=0x4e434442;";
 static int read_pragma(sqlite3 *db, const char *sql, int *value) {
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
@@ -156,6 +176,99 @@ static int read_pragma(sqlite3 *db, const char *sql, int *value) {
     sqlite3_finalize(stmt);
     return rc;
 }
+/* --- Schema versioning ---------------------------------------------------
+ * MEDIA_DB_SCHEMA_VERSION is the current on-disk schema version. s_media_schema
+ * creates v1 from scratch. To change the schema: add a case in db_migrate() to
+ * upgrade user_version N -> N+1 and bump MEDIA_DB_SCHEMA_VERSION. */
+#define MEDIA_DB_SCHEMA_VERSION 1
+static int db_set_user_version(sqlite3 *db, int version) {
+    char sql[48];
+    snprintf(sql, sizeof(sql), "PRAGMA user_version=%d", version);
+    return media_db_exec(db, sql);
+}
+static int db_migrate(sqlite3 *db, int from) {
+    for (int v = from; v < MEDIA_DB_SCHEMA_VERSION; v++) {
+        const char *sql = NULL;
+        switch (v) {
+            /* case 1: sql = "ALTER TABLE episodes ADD COLUMN ...;"; break; */
+            default:
+                return SQLITE_NOTADB;
+        }
+        int rc = media_db_begin(db);
+        if (rc == SQLITE_OK)
+            rc = media_db_end(db, media_db_exec(db, sql));
+        if (rc != SQLITE_OK)
+            return rc;
+    }
+    return SQLITE_OK;
+}
+/* "ok" on a healthy DB, SQLITE_CORRUPT otherwise. Detects the silent-write
+ * corruption a counterfeit SD card can produce (writes past real capacity). */
+static int db_quick_check(sqlite3 *db) {
+    sqlite3_stmt *stmt = NULL;
+    printf("[media_db] db_quick_check: begin\n");
+    int rc = sqlite3_prepare_v2(db, "PRAGMA quick_check", -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            const unsigned char *text = sqlite3_column_text(stmt, 0);
+            printf("[media_db] db_quick_check: result='%s'\n", text ? (const char *)text : "(null)");
+            rc = (text && strcmp((const char *)text, "ok") == 0) ? SQLITE_OK : SQLITE_CORRUPT;
+        } else if (rc == SQLITE_DONE)
+            rc = SQLITE_OK;
+        /* Any other step error (IO/NOMEM) is passed through untouched so a
+         * transient read error never triggers a destructive rebuild. */
+    }
+    printf("[media_db] db_quick_check: end rc=%d\n", rc);
+    sqlite3_finalize(stmt);
+    return rc;
+}
+static int db_configure(sqlite3 *db) {
+    /* page_size is deliberately omitted: SQLITE_DEFAULT_PAGE_SIZE is already 4096,
+     * and PRAGMA page_size fails with SQLITE_NOTADB on a freshly-created 0-byte file
+     * (no header yet). journal_mode needs a real header, so run this only after the
+     * schema exists. */
+    return media_db_exec(
+        db, "PRAGMA journal_mode=PERSIST;PRAGMA synchronous=FULL;PRAGMA "
+            "foreign_keys=ON;PRAGMA cache_size=-128;PRAGMA temp_store=MEMORY;PRAGMA max_page_count=262144;");
+}
+/* Validate an existing DB (identity, integrity, version) or create a fresh one.
+ * Returns SQLITE_OK, SQLITE_NOTADB for a foreign/newer file, or SQLITE_CORRUPT
+ * if an existing DB fails quick_check and must be rebuilt by the caller. */
+static int db_open_schema(sqlite3 *db, bool existing) {
+    if (!existing) {
+        /* Fresh DB is a 0-byte file with no header yet; the CREATE TABLEs below
+         * write the header as a side effect. Do not read any pragma first. */
+        int rc = media_db_begin(db);
+        if (rc == SQLITE_OK)
+            rc = media_db_end(db, media_db_exec(db, s_media_schema));
+        if (rc == SQLITE_OK)
+            rc = db_set_user_version(db, MEDIA_DB_SCHEMA_VERSION);
+        printf("[media_db] db_open_schema: new rc=%d\n", rc);
+        return rc;
+    }
+    int version = 0, application = 0;
+    int rc = read_pragma(db, "PRAGMA user_version", &version);
+    if (rc == SQLITE_OK)
+        rc = read_pragma(db, "PRAGMA application_id", &application);
+    if (rc != SQLITE_OK) {
+        printf("[media_db] db_open_schema: read_pragma rc=%d\n", rc);
+        return rc;
+    }
+    printf("[media_db] db_open_schema: user_version=%d application=0x%x\n", version, application);
+    if (application != 0x4e434442)
+        return SQLITE_NOTADB;
+    rc = db_quick_check(db);
+    if (rc != SQLITE_OK)
+        return rc;
+    if (version > MEDIA_DB_SCHEMA_VERSION)
+        return SQLITE_NOTADB;
+    if (version < MEDIA_DB_SCHEMA_VERSION)
+        return db_migrate(db, version);
+    return SQLITE_OK;
+}
+static bool s_db_needs_rescan;
+bool media_db_needs_rescan(void) { return s_db_needs_rescan; }
 static int db_open(void) {
     if (s_media_db_ctx.database)
         return SQLITE_OK;
@@ -171,33 +284,69 @@ static int db_open(void) {
     bool existing = stat(MEDIA_DB_PATH, &st) == 0;
     if (!existing && errno != ENOENT)
         return SQLITE_IOERR;
-    if (existing && st.st_size == 0)
-        return SQLITE_NOTADB;
+    /* A zero-length file is a failed partial create; drop it and start fresh. */
+    if (existing && st.st_size == 0) {
+        unlink(MEDIA_DB_PATH);
+        existing = false;
+    }
+
     sqlite3 *db = NULL;
+    printf("[media_db] db_open: open_v2 existing=%d size=%ld\n", existing, existing ? (long)st.st_size : -1L);
     int rc = sqlite3_open_v2(MEDIA_DB_PATH, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "nomadcast-sd");
     if (rc != SQLITE_OK) {
         if (db)
             sqlite3_close(db);
+        printf("[media_db] db_open: open_v2 failed rc=%d\n", rc);
         return rc;
     }
     sqlite3_extended_result_codes(db, 1);
     sqlite3_busy_timeout(db, 100);
-    rc = media_db_exec(
-        db, "PRAGMA page_size=4096;PRAGMA journal_mode=PERSIST;PRAGMA synchronous=FULL;PRAGMA "
-            "foreign_keys=ON;PRAGMA cache_size=-128;PRAGMA temp_store=MEMORY;PRAGMA max_page_count=262144;");
-    int version = 0, application = 0;
-    if (rc == SQLITE_OK)
-        rc = read_pragma(db, "PRAGMA user_version", &version);
-    if (rc == SQLITE_OK)
-        rc = read_pragma(db, "PRAGMA application_id", &application);
-    if (rc == SQLITE_OK && existing && (version != 1 || application != 0x4e434442))
-        rc = SQLITE_NOTADB;
-    if (rc == SQLITE_OK && !existing) {
-        rc = media_db_begin(db);
+    if (!existing) {
+        /* New DB: create the schema first so a header exists before configure(). */
+        rc = db_open_schema(db, false);
+        printf("[media_db] db_open: new schema rc=%d\n", rc);
+        if (rc == SQLITE_OK) {
+            printf("[media_db] db_open: configure...\n");
+            rc = db_configure(db);
+            printf("[media_db] db_open: configure rc=%d\n", rc);
+        }
+    } else {
+        printf("[media_db] db_open: configure...\n");
+        rc = db_configure(db);
+        printf("[media_db] db_open: configure rc=%d\n", rc);
         if (rc == SQLITE_OK)
-            rc = media_db_end(db, media_db_exec(db, s_media_schema));
+            rc = db_open_schema(db, true);
+        printf("[media_db] db_open: schema rc=%d\n", rc);
     }
-    if (rc != SQLITE_OK) {
+
+    /* Recover a corrupt catalog: set it aside and rebuild an empty one. The SD
+     * audio files remain on disk; media_db_needs_rescan() lets the app re-index. */
+    if (rc == SQLITE_CORRUPT && existing) {
+        sqlite3_close(db);
+        db = NULL;
+        unlink(MEDIA_DB_PATH "-journal");
+        unlink(MEDIA_DB_PATH ".corrupt");
+        if (rename(MEDIA_DB_PATH, MEDIA_DB_PATH ".corrupt") != 0)
+            unlink(MEDIA_DB_PATH);
+        rc = sqlite3_open_v2(MEDIA_DB_PATH, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "nomadcast-sd");
+        if (rc == SQLITE_OK) {
+            sqlite3_extended_result_codes(db, 1);
+            sqlite3_busy_timeout(db, 100);
+            rc = db_open_schema(db, false);
+            if (rc == SQLITE_OK)
+                rc = db_configure(db);
+        }
+        if (rc == SQLITE_OK) {
+            s_db_needs_rescan = true;
+            printf("[media_db] catalog corrupt; rebuilt empty (rescan needed)\n");
+        } else {
+            if (db)
+                sqlite3_close(db);
+            unlink(MEDIA_DB_PATH);
+            unlink(MEDIA_DB_PATH "-journal");
+            return rc;
+        }
+    } else if (rc != SQLITE_OK) {
         sqlite3_close(db);
         if (!existing) {
             unlink(MEDIA_DB_PATH);
@@ -205,6 +354,7 @@ static int db_open(void) {
         }
         return rc;
     }
+
     s_media_db_ctx.database = db;
     return SQLITE_OK;
 }
@@ -278,6 +428,8 @@ typedef struct {
 static void media_db_worker(void *arg) {
     (void)arg;
     media_db_request_t *request;
+    unsigned ops = 0;
+    printf("[media_db] worker started (stack 24K, prio 3)\n");
     for (;;) {
         if (xQueueReceive(s_media_db_ctx.requests, &request, portMAX_DELAY) != pdTRUE)
             continue;
@@ -289,21 +441,39 @@ static void media_db_worker(void *arg) {
                 request->result = request->operation(s_media_db_ctx.database, request->argument);
         }
         xSemaphoreGive(request->done);
+        if ((++ops & 0x3FFu) == 0u) /* every 1024 ops, report worst-case stack use */
+            printf("[media_db] stack high-water: %u bytes\n",
+                   (unsigned)uxTaskGetStackHighWaterMark(NULL));
     }
 }
 bool media_db_init(void) {
     if (s_media_db_ctx.requests)
         return true;
+    printf("[media_db] init: begin\n");
     sqlite3_mem_methods allocator = {db_malloc, db_free,       db_realloc,        db_size,
                                      db_round,  db_alloc_init, db_alloc_shutdown, NULL};
-    if (sqlite3_config(SQLITE_CONFIG_MALLOC, &allocator) != SQLITE_OK)
+    if (sqlite3_config(SQLITE_CONFIG_MALLOC, &allocator) != SQLITE_OK) {
+        printf("[media_db] init: sqlite3_config FAILED\n");
         return false;
+    }
     s_media_db_ctx.admission = xSemaphoreCreateMutex();
     s_media_db_ctx.requests = xQueueCreate(8, sizeof(media_db_request_t *));
-    if (!s_media_db_ctx.admission || !s_media_db_ctx.requests)
+    if (!s_media_db_ctx.admission || !s_media_db_ctx.requests) {
+        printf("[media_db] init: queue/mutex alloc FAILED\n");
         goto fail;
-    if (xTaskCreate(media_db_worker, "media_db", 16384, NULL, 3, &s_media_db_ctx.owner) != pdPASS)
+    }
+    /* usStackDepth is in WORDS (4 bytes), not bytes: 16384 words = 64 KiB. Put
+     * the stack in PSRAM (this worker only does SQLite on the SD card via the
+     * custom PSRAM allocator — no NVS/flash writes that would be unsafe on a
+     * PSRAM stack) so it does not consume ~64 KiB of the scarce internal DRAM
+     * that the AAC decoder / MP4 extractor need to allocate during playback. */
+    if (xTaskCreatePinnedToCoreWithCaps(media_db_worker, "media_db", 16384, NULL, 3,
+                                        &s_media_db_ctx.owner, tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        printf("[media_db] init: xTaskCreatePinnedToCoreWithCaps FAILED (stack 16384 words)\n");
         goto fail;
+    }
+    printf("[media_db] init: OK\n");
     return true;
 fail:
     if (s_media_db_ctx.requests)
@@ -353,18 +523,48 @@ void media_db_resume(void) {
     s_media_db_ctx.suspended = false;
     if (s_media_db_ctx.admission)
         xSemaphoreGive(s_media_db_ctx.admission);
+    run_resume_hooks();
 }
 #else
+/* Host simulator / unit tests. SQLite is compiled with SQLITE_THREADSAFE=0
+ * (no internal mutexes), and — unlike the ESP build — there is no worker thread
+ * here to serialize DB access. Guard the shared connection and the suspend flag
+ * with a C11 atomic spinlock so concurrent media_db_run() callers cannot corrupt
+ * the single connection. Critical sections are short (in-memory SQLite + stat),
+ * so busy-waiting is acceptable on the host. */
+#include <stdatomic.h>
+static atomic_flag s_host_db_lock = ATOMIC_FLAG_INIT;
+static void host_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&s_host_db_lock, memory_order_acquire)) {
+    }
+}
+static void host_unlock(void) { atomic_flag_clear_explicit(&s_host_db_lock, memory_order_release); }
+
 bool media_db_init(void) { return true; }
 int media_db_run(media_db_operation_t operation, void *argument) {
+    host_lock();
+    int rc;
     if (s_media_db_ctx.suspended)
-        return SQLITE_BUSY;
-    int rc = db_open();
-    return rc == SQLITE_OK ? operation(s_media_db_ctx.database, argument) : rc;
+        rc = SQLITE_BUSY;
+    else {
+        rc = db_open();
+        if (rc == SQLITE_OK)
+            rc = operation(s_media_db_ctx.database, argument);
+    }
+    host_unlock();
+    return rc;
 }
 bool media_db_suspend(void) {
+    host_lock();
     s_media_db_ctx.suspended = true;
-    return db_close() == SQLITE_OK;
+    int rc = db_close();
+    host_unlock();
+    return rc == SQLITE_OK;
 }
-void media_db_resume(void) { s_media_db_ctx.suspended = false; }
+void media_db_resume(void) {
+    host_lock();
+    s_media_db_ctx.suspended = false;
+    host_unlock();
+    run_resume_hooks();
+}
 #endif

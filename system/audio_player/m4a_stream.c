@@ -3,6 +3,7 @@
 #include "m4a_stream.h"
 #include "esp_aac_dec.h"
 #include "esp_extractor.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mp4_extractor.h"
 #include "esp_timer.h"
@@ -65,8 +66,10 @@ static int prepare(audio_element_handle_t element, m4a_stream_ctx_t *ctx) {
         return AEL_IO_ABORT;
     if (http_source_open_ex(&ctx->http, audio_element_get_uri(element), cancelled, ctx) != ESP_OK)
         return cancelled(ctx) ? AEL_IO_ABORT : AEL_IO_FAIL;
-    if (esp_mp4_extractor_register() != ESP_EXTRACTOR_ERR_OK)
+    if (esp_mp4_extractor_register() != ESP_EXTRACTOR_ERR_OK) {
+        ESP_LOGE(TAG, "extractor register failed");
         return AEL_IO_FAIL;
+    }
     ctx->registered = true;
     esp_extractor_config_t config = {
         .type = ESP_EXTRACTOR_TYPE_MP4,
@@ -77,11 +80,23 @@ static int prepare(audio_element_handle_t element, m4a_stream_ctx_t *ctx) {
         .in_ctx = &ctx->http,
         .out_pool_size = 64 * 1024,
     };
-    if (esp_extractor_open(&config, &ctx->extractor) != ESP_EXTRACTOR_ERR_OK ||
-        esp_extractor_parse_stream(ctx->extractor) != ESP_EXTRACTOR_ERR_OK ||
-        esp_extractor_get_stream_info(ctx->extractor, ESP_EXTRACTOR_STREAM_TYPE_AUDIO, 0, &ctx->track) !=
-            ESP_EXTRACTOR_ERR_OK)
+    esp_extractor_err_t xret = esp_extractor_open(&config, &ctx->extractor);
+    if (xret != ESP_EXTRACTOR_ERR_OK) {
+        ESP_LOGE(TAG, "extractor_open failed: %d (internal_free=%u largest=%u)", (int)xret,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         return cancelled(ctx) ? AEL_IO_ABORT : AEL_IO_FAIL;
+    }
+    xret = esp_extractor_parse_stream(ctx->extractor);
+    if (xret != ESP_EXTRACTOR_ERR_OK) {
+        ESP_LOGE(TAG, "extractor_parse failed: %d (http_failed=%d)", (int)xret, ctx->http.failed);
+        return cancelled(ctx) ? AEL_IO_ABORT : AEL_IO_FAIL;
+    }
+    xret = esp_extractor_get_stream_info(ctx->extractor, ESP_EXTRACTOR_STREAM_TYPE_AUDIO, 0, &ctx->track);
+    if (xret != ESP_EXTRACTOR_ERR_OK) {
+        ESP_LOGE(TAG, "get_stream_info failed: %d", (int)xret);
+        return cancelled(ctx) ? AEL_IO_ABORT : AEL_IO_FAIL;
+    }
     if (ctx->track.audio_info.format != ESP_EXTRACTOR_AUDIO_FORMAT_AAC) {
         ESP_LOGE(TAG, "Only AAC in MP4 is supported (no ALAC/DRM)");
         return AEL_IO_FAIL;

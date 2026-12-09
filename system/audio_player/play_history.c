@@ -88,7 +88,10 @@ done:
     sqlite3_finalize(s);
     return rc;
 }
-void play_history_init(void) { media_db_init(); }
+void play_history_init(void) {
+    media_db_init();
+    media_db_add_resume_hook(play_history_save);
+}
 void play_history_upsert(const char *path, int64_t byte, int sec) {
     if (!path || !path[0] || strlen(path) >= 512 || byte < 0 || sec < 0)
         return;

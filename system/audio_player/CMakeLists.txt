@@ -1,5 +1,6 @@
 idf_component_register(
     SRCS "audio_player.c"
+         "aac_adts_decoder.c"
          "http_source.c"
          "m4a_stream.c"
          "play_history.c"

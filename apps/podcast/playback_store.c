@@ -1,5 +1,6 @@
 #include "playback_store.h"
 #include "play_history.h"
+#include "media_db.h"
 #include "podcast_store.h"
 #include <limits.h>
 #include <string.h>
@@ -10,8 +11,10 @@ typedef struct {
 } playback_dirty_t;
 static playback_dirty_t s_playback_dirty[32];
 void playback_reset(void) { memset(s_playback_dirty, 0, sizeof(s_playback_dirty)); }
+static void playback_save_hook(void) { (void)playback_save(); }
 bool playback_init(struct PodcastApp *app) {
     (void)app;
+    media_db_add_resume_hook(playback_save_hook);
     return playback_save();
 }
 bool playback_save(void) {

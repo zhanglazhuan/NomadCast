@@ -966,15 +966,21 @@ static int cleanup_batch(sqlite3 *db, void *arg) {
         rc = media_db_begin(db);
         if (rc != SQLITE_OK)
             goto done;
+        /* The two statements must target the SAME stale asset: ORDER BY
+         * channel_id,episode_id makes both LIMIT-1 subqueries deterministic and
+         * identical (episode_id is the assets PK), so the queued path and the
+         * availability flip can never refer to different rows. */
         rc = media_db_exec(
             db, "INSERT OR IGNORE INTO cleanup(path) SELECT a.path FROM assets a JOIN cleanup_channels g ON "
                 "g.channel_id=a.channel_id "
-                "JOIN channels c ON c.id=a.channel_id WHERE a.epoch<c.epoch AND a.available=1 LIMIT 1;");
+                "JOIN channels c ON c.id=a.channel_id WHERE a.epoch<c.epoch AND a.available=1 ORDER BY "
+                "a.channel_id,a.episode_id LIMIT 1;");
         if (rc == SQLITE_OK)
             rc = media_db_exec(
                 db, "UPDATE assets SET available=0 WHERE episode_id=(SELECT a.episode_id FROM assets a JOIN "
                     "cleanup_channels g ON g.channel_id=a.channel_id "
-                    "JOIN channels c ON c.id=a.channel_id WHERE a.epoch<c.epoch AND a.available=1 LIMIT 1);");
+                    "JOIN channels c ON c.id=a.channel_id WHERE a.epoch<c.epoch AND a.available=1 ORDER BY "
+                    "a.channel_id,a.episode_id LIMIT 1);");
         if (rc == SQLITE_OK)
             rc = media_db_exec(db, "DELETE FROM cleanup_channels WHERE channel_id=(SELECT g.channel_id FROM "
                                    "cleanup_channels g JOIN channels c ON c.id=g.channel_id "

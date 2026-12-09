@@ -574,7 +574,13 @@ static void build_error(lv_obj_t* parent, const char* msg, NetworkPage* np) {
     lv_label_set_text(line1, msg ? msg : tr(STR_FAILED_TO_LOAD_CONTENT));
     lv_obj_set_style_text_color(line1, lv_color_hex(0x666666), 0);
     lv_obj_set_style_text_font(line1, g_cjk_font, 0);
-    lv_obj_set_size(line1, 200, LV_SIZE_CONTENT);
+    /* page.container is a flex COLUMN whose default cross-align is START (left),
+     * so a fixed-width 200px label sits left and lv_obj_align(CENTER) is ignored.
+     * FLOATING detaches it from the flex layout, full width + centered text keeps
+     * the (possibly wrapped) CJK/English message horizontally centered. */
+    lv_obj_add_flag(line1, LV_OBJ_FLAG_FLOATING);
+    lv_obj_set_size(line1, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(line1, 10, 0);
     lv_label_set_long_mode(line1, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(line1, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(line1, LV_ALIGN_CENTER, 0, -30);

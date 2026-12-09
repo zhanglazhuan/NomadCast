@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aac_adts_decoder.h"
 #include "aac_decoder.h"
 #include "app_event.h"
 #include "audio_common.h"
@@ -41,6 +42,7 @@
 #include "http_stream.h"
 #include "i2s_stream.h"
 #include "media_db.h"
+#include "media_lib_adapter.h"
 #include "mp3_decoder.h"
 #include "nomadcast.h"
 #include "play_history.h"
@@ -270,6 +272,15 @@ static int http_stream_event_handler(http_stream_event_msg_t *msg) {
  * Pipeline build / teardown
  * ══════════════════════════════════════════════════════════════════════════ */
 
+/* Classify a local audio file by sniffing its leading bytes (defined below). */
+typedef enum {
+    LOCAL_CODEC_UNKNOWN = 0,
+    LOCAL_CODEC_ADTS,
+    LOCAL_CODEC_MP4,
+    LOCAL_CODEC_MP3,
+} local_codec_t;
+static local_codec_t sniff_local_codec(const char *path);
+
 /* Convert user URI → esp_audio-compatible form */
 static void to_esp_uri(const char *in, char *out, int out_sz) {
     if (strncmp(in, "http", 4) == 0)
@@ -344,7 +355,15 @@ static bool pipeline_build(void) {
         audio_pipeline_register(s_audio_player_ctx.pipeline, reader, "reader");
 
         /* ── Decoder (auto-detect format) ── */
-        audio_element_handle_t decoder = create_decoder();
+        /* Local AAC-ADTS (the remuxed .aac) is routed through the esp_aac_dec
+         * element: ADF's precompiled aac_decoder cannot decode HE-AAC (SBR) ADTS
+         * and fails with "AAC decoder encountered error 1 40", while esp_aac_dec —
+         * the codec the streaming M4A path already uses — decodes it with
+         * aac_plus_enable=true.  Round Table China (MP3) and other formats keep
+         * going through esp_decoder. */
+        const bool local_adts = strncmp(s_audio_player_ctx.esp_uri, "http", 4) != 0 &&
+                                sniff_local_codec(s_audio_player_ctx.uri) == LOCAL_CODEC_ADTS;
+        audio_element_handle_t decoder = local_adts ? aac_adts_decoder_init() : create_decoder();
         if (!decoder) {
             ESP_LOGE(TAG, "decoder init failed");
             goto fail;
@@ -464,8 +483,18 @@ static void build_resume_uri(char *out, size_t out_sz) {
  * ══════════════════════════════════════════════════════════════════════════ */
 
 bool audio_player_init(void) {
-    if (!media_db_init())
-        return false;
+    /* The precompiled esp_extractor (network .m4a) allocates through
+     * media_lib_module_malloc()/media_lib_free(), which route to a static
+     * media_os_lib struct only populated by media_lib_add_default_adapter().
+     * Without it every media_lib_malloc() returns NULL and the extractor fails
+     * with NO_MEM ("extractor register/open failed"). Idempotent (memcpy). */
+    media_lib_add_default_adapter();
+    /* Local playback must NOT depend on the SQLite catalog/play-history DB: the
+     * audio pipeline only needs the SD file + decoder. media_db is a separate
+     * concern (play-history persistence) and initializes lazily via
+     * media_db_run() when the podcast app is up. Gating playback on it here
+     * broke local play/seek whenever the DB was unavailable (e.g. a counterfeit
+     * SD card whose catalog is rebuilt empty). */
     /* Cache the device ID here, on the caller's internal-DRAM stack, so the
      * http_stream element task never has to touch NVS/flash itself. */
     if (s_device_id[0] == '\0')
@@ -628,13 +657,6 @@ static bool path_has_ext(const char *path, const char *ext) {
  * container whose remux fell back to `mp4_copy_file`.  The decoder sniffs
  * content too, so resume must route by content — not extension — or a MP4
  * mislabelled `.aac` gets ADTS-align-seeked and stalls. */
-typedef enum {
-    LOCAL_CODEC_UNKNOWN = 0,
-    LOCAL_CODEC_ADTS,
-    LOCAL_CODEC_MP4,
-    LOCAL_CODEC_MP3,
-} local_codec_t;
-
 static local_codec_t sniff_local_codec(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f)
@@ -656,8 +678,23 @@ static local_codec_t sniff_local_codec(const char *path) {
         return LOCAL_CODEC_MP3;
 
     /* ADTS AAC: 0xFFF sync, layer bits 00 (b[1] in {0xF0,0xF1,0xF8,0xF9}). */
-    if (n >= 2 && b[0] == 0xFF && (b[1] & 0xF6) == 0xF0)
+    if (n >= 2 && b[0] == 0xFF && (b[1] & 0xF6) == 0xF0) {
+        /* Diagnostic: dump the ADTS header so we can tell LC-AAC from HE-AAC.
+         * profile 0/1/2 = Main/LC/SSR; sfi selects the core sample rate (a HE-AAC
+         * stream signals the SBR *core* rate here, e.g. 22050/24000, while LC
+         * signals the full 44100/48000). */
+        static const int sf_rates[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
+                                         22050, 16000, 12000, 11025, 8000,  7350};
+        if (n >= 4) {
+            int prof = (b[2] >> 6) & 3;
+            int sfi = (b[2] >> 2) & 15;
+            int cc = ((b[2] & 1) << 2) | ((b[3] >> 6) & 3);
+            ESP_LOGI(TAG, "sniff: ADTS profile=%d sfi=%d rate=%d ch=%d (%s)", prof, sfi,
+                     (sfi >= 0 && sfi < 13) ? sf_rates[sfi] : -1, cc,
+                     sfi == 7 || sfi == 6 ? "HE-AAC core rate" : "LC rate");
+        }
         return LOCAL_CODEC_ADTS;
+    }
 
     /* MP3 without ID3: 0xFFE sync (b[1] top 3 bits set, layer bits non-zero). */
     if (n >= 2 && b[0] == 0xFF && (b[1] & 0xE0) == 0xE0)
@@ -729,15 +766,16 @@ static bool align_adts_frame(const char *path, int64_t *byte_pos) {
  * codec, so the reader opens at position 0, the decoder consumes the header,
  * and only then do we drop the buffered header bytes and seek the reader. */
 static void apply_local_byte_seek(void) {
-    if (s_audio_player_ctx.resume_byte <= 0)
-        return;
     if (strncmp(s_audio_player_ctx.esp_uri, "http", 4) == 0)
         return;
 
     /* Route by sniffed CONTENT, not the on-SD extension (the downloader names
      * every file `.aac`, but a remux-failure fallback leaves MP4 or MP3 bytes
-     * under that name). */
+     * under that name).  Sniff on EVERY local open (even a fresh offset-0 play)
+     * so the ADTS header diagnostic (LC vs HE-AAC core rate) is always logged. */
     local_codec_t codec = sniff_local_codec(s_audio_player_ctx.uri);
+    if (s_audio_player_ctx.resume_byte <= 0)
+        return;
 
     /* MP4 containers (M4A/MP4/M4B): ADF's precompiled AAC decoder is a
      * positional stream parser — frame boundaries come from the moov sample
