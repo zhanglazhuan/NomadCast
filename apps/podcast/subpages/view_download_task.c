@@ -723,6 +723,9 @@ static lv_obj_t* build_download_task_page(struct PodcastApp* app, void* user_dat
     lv_obj_set_style_bg_color(page.container, lv_color_hex(0xF5F5F5), 0);
     lv_obj_set_style_pad_all(page.container, 8, 0);
     lv_obj_set_style_pad_row(page.container, 6, 0);
+    /* 整个页面固定不滚动：只有下方的音频列表(list_container)可垂直滚动 */
+    lv_obj_set_scroll_dir(page.container, LV_DIR_NONE);
+    lv_obj_set_scroll_dir(page.screen, LV_DIR_NONE);
 
     /* 上下文 */
     DownloadTaskPageCtx* ctx = malloc(sizeof(DownloadTaskPageCtx));
@@ -739,10 +742,19 @@ static lv_obj_t* build_download_task_page(struct PodcastApp* app, void* user_dat
     /* 表头 (全选 switch | ALL | Title | Status) */
     build_list_header(page.container, ctx);
 
-    /* 音频列表 — flex_grow=1 fills remaining space between header and action bar */
+    /* 音频列表 — 固定高度(容器高 − 统计卡片64 − 表头28 − 内边距16 − 行距12)。
+     * 不用 flex_grow：本工程 LVGL 下 flex-grow 对高度不生效，列表会按内容
+     * (每页 20 行×32px=640px) 撑高，导致容器溢出 → 整页跟着滚动。 */
+    int list_h = lv_display_get_vertical_resolution(lv_display_get_default())
+                 - LV_STATUS_BAR_HEIGHT      /* 24 状态栏占位 */
+                 - LV_PAGE_HEADER_HEIGHT     /* 28 页面 header */
+                 - 64                        /* 统计卡片 */
+                 - 28                        /* 表头 */
+                 - 16                        /* container pad_all 8×2 */
+                 - 12;                       /* container pad_row 6×2 */
+    if (list_h < 40) list_h = 40;
     lv_obj_t* list_container = lv_obj_create(page.container);
-    lv_obj_set_size(list_container, LV_PCT(100), 0);  /* height=0, flex_grow expands */
-    lv_obj_set_flex_grow(list_container, 1);
+    lv_obj_set_size(list_container, LV_PCT(100), list_h);
     lv_obj_set_style_border_width(list_container, 0, 0);
     lv_obj_set_style_bg_color(list_container, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_pad_all(list_container, 0, 0);
