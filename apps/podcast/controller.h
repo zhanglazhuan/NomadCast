@@ -178,6 +178,31 @@ bool podcast_controller_is_downloaded(struct PodcastApp *app, podcast_key_t eid)
  *  no episode is loaded. Call on the LVGL owner task. */
 void podcast_controller_toggle_play_pause(struct PodcastApp *app);
 
+/** Advance to the next episode in the playback queue and play it. No-op at the
+ *  queue tail. Call on the LVGL owner task (physical next-track key). */
+void podcast_controller_play_next(struct PodcastApp *app);
+
+/** Retreat to the previous episode in the playback queue and play it. No-op at
+ *  the queue head. Call on the LVGL owner task (physical prev-track key). */
+void podcast_controller_play_prev(struct PodcastApp *app);
+
+/* ── Sleep timer (player stop popup) ─────────────────────────────────────── */
+
+typedef enum {
+    PODCAST_SLEEP_OFF = 0,      /* no timer */
+    PODCAST_SLEEP_BY_TIME,      /* stop after `value` minutes */
+    PODCAST_SLEEP_BY_TRACKS,    /* auto-advance `value` episodes, then stop */
+} podcast_sleep_mode_t;
+
+/** Arm the playback stop timer. BY_TIME: stop after `value` minutes.
+ *  BY_TRACKS: play `value` episodes (current included), auto-advancing between
+ *  them, then stop. OFF / value<=0 cancels. Call on the LVGL owner task. */
+void podcast_controller_set_sleep_timer(struct PodcastApp *app,
+                                        podcast_sleep_mode_t mode, int value);
+
+/** Cancel any armed sleep timer. Call on the LVGL owner task. */
+void podcast_controller_cancel_sleep_timer(struct PodcastApp *app);
+
 /* ── Download ────────────────────────────────────────────────────────────── */
 
 /** Start downloading an episode */

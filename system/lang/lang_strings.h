@@ -322,5 +322,15 @@ enum {
     STR_BATTERY_SHUTDOWN,
     STR_BATTERY_BOOT_BLOCKED,
 
+    /* Podcast — player sleep timer (stop popup) */
+    STR_CLOSE,
+    STR_SLEEP_TIMER_SET,
+    STR_SLEEP_TIMER_STOPPED,
+
+    /* Player — loop mode */
+    STR_LOOP_SEQUENTIAL,
+    STR_LOOP_SINGLE,
+    STR_PLAYER_END_OF_LIST,
+
     STR_COUNT
 };

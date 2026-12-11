@@ -24,6 +24,36 @@ extern PodcastApp g_podcast_app;
 
 static void fmt_time(int sec, char* buf, int sz);
 
+/* Set the now-playing title label, re-centering short titles and re-running the
+ * horizontal marquee for long ones. Shared by the page build and the physical
+ * prev/next track-switch refresh (which reuses the same label in place). */
+static void player_set_title(lv_obj_t *label, const char *tname) {
+    lv_anim_del(label, (lv_anim_exec_xcb_t)lv_obj_set_x);
+    lv_label_set_text(label, tname);
+
+    lv_point_t tsz;
+    lv_text_get_size(&tsz, tname, g_cjk_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int32_t title_w = lv_display_get_horizontal_resolution(lv_display_get_default()) * 85 / 100;
+
+    if (tsz.x > title_w) {
+        lv_obj_align(label, LV_ALIGN_LEFT_MID, 0, 0);
+        int32_t scroll_end = title_w - tsz.x;        /* 负值：向左滚动 */
+        uint32_t dur = (uint32_t)(-scroll_end) * 12; /* ~12 ms/px */
+        if (dur < 800) dur = 800;
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, label);
+        lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_x);
+        lv_anim_set_values(&a, 0, scroll_end);
+        lv_anim_set_duration(&a, dur);
+        lv_anim_set_repeat_delay(&a, 2000);
+        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_start(&a);
+    } else {
+        lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+    }
+}
+
 /* ── Player position polling ───────────────────────────────────────────── */
 
 typedef struct {
@@ -31,6 +61,8 @@ typedef struct {
     lv_obj_t   *time_label;
     lv_obj_t   *total_label;    /* right-aligned "1:05" — refreshed once the real duration is known */
     lv_obj_t   *pp_label;       /* play/pause button glyph — synced to model state */
+    lv_obj_t   *title_label;    /* now-playing title — refreshed on track switch */
+    lv_obj_t   *artist_label;   /* now-playing artist — refreshed on track switch */
     int         duration;
     podcast_key_t episode_id;
     podcast_key_t channel_id;
@@ -43,14 +75,42 @@ static void player_pos_timer_cb(lv_timer_t *timer) {
     PlayerCtx *ctx = (PlayerCtx *)lv_timer_get_user_data(timer);
     if (!ctx) return;
 
-    if(podcast_model_is_playing(&g_podcast_app)&&!hal_audio_is_playing())
-        podcast_model_set_playing(&g_podcast_app,false);
+    /* Natural-end detection now lives in the controller's poll (podcast_controller_poll),
+     * which also owns the stop-popup auto-advance. The player page only mirrors the
+     * resulting model state below. */
 
     /* Keep the play/pause glyph in sync with playback state, which may be
      * toggled by the physical key from another thread. */
     if (ctx->pp_label && lv_obj_is_valid(ctx->pp_label)) {
         lv_label_set_text(ctx->pp_label,
             podcast_model_is_playing(&g_podcast_app) ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+    }
+
+    /* Physical prev/next key switched the track: the controller advanced the
+     * queue and started the new episode. Refresh this page's title/artist and
+     * reset the duration in place — without re-triggering playback (the on-screen
+     * buttons do a full page rebuild instead; this path stays put and just
+     * re-labels). */
+    podcast_key_t cur_eid = podcast_model_get_current_episode_id(&g_podcast_app);
+    if (podcast_key_valid(cur_eid) && !podcast_key_equal(cur_eid, ctx->episode_id)) {
+        ctx->episode_id = cur_eid;
+        const Episode *ep = podcast_model_get_episode_by_id(&g_podcast_app, cur_eid);
+        const Channel *ch = ep ? podcast_model_get_channel_by_id(&g_podcast_app, ep->channel_id) : NULL;
+        ctx->channel_id = ep ? ep->channel_id : PODCAST_KEY_NONE;
+
+        if (ctx->title_label && lv_obj_is_valid(ctx->title_label))
+            player_set_title(ctx->title_label, ep ? ep->title : "");
+        if (ctx->artist_label && lv_obj_is_valid(ctx->artist_label))
+            lv_label_set_text(ctx->artist_label, ch ? ch->artist : "");
+
+        ctx->duration = ep ? ep->duration_sec : 0;
+        if (ctx->total_label && lv_obj_is_valid(ctx->total_label)) {
+            char db[16]; fmt_time(ctx->duration, db, sizeof(db));
+            lv_label_set_text(ctx->total_label, db);
+        }
+        if (ctx->pbar && lv_obj_is_valid(ctx->pbar))
+            lv_slider_set_range(ctx->pbar, 0, ctx->duration > 0 ? ctx->duration : 1);
+        ctx->last_saved = 0;
     }
 
     if (!podcast_model_is_playing(&g_podcast_app)) return;
@@ -161,8 +221,37 @@ static void on_play_pause(lv_event_t* e) {
             podcast_model_is_playing(&g_podcast_app) ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
     }
 }
-static void on_prev(lv_event_t* e) { (void)e; }
-static void on_next(lv_event_t* e) { (void)e; }
+/* ── Prev / Next ────────────────────────────────────────────────────────── */
+/* 上一首/下一首在播放队列里导航（队列由「选中后播放」/「播放整张专辑」建立）。
+ * 先推进/回退 queue_index，再用 build_player_page 的 episode 流程重建播放页
+ * 并开始播放新曲目。文件级标志把「返回按钮是否显示」带过重建，保证从频道推入
+ * 的播放页保留返回按钮、从底部 Tab 进入的播放页保持无返回按钮。 */
+
+static bool s_player_from_channel  = false;  /* 当前播放页的返回按钮状态 */
+static bool s_track_switch_pending = false;  /* 下一次 build 是上/下一首切换 */
+
+static void player_switch_to(struct PodcastApp *app, podcast_key_t eid) {
+    player_open_arg_t *arg = malloc(sizeof(*arg));
+    if (!arg) return;
+    memset(arg, 0, sizeof(*arg));
+    arg->episode_id = eid;
+    s_track_switch_pending = true;
+    page_navigator_navigate_to(&app->view->page_nav, app, PAGE_PLAYER, arg);
+}
+
+static void on_prev(lv_event_t* e) {
+    (void)e;
+    podcast_key_t eid = podcast_model_queue_prev(&g_podcast_app);
+    if (!podcast_key_valid(eid)) return;   /* 已在队列头 */
+    player_switch_to(&g_podcast_app, eid);
+}
+
+static void on_next(lv_event_t* e) {
+    (void)e;
+    podcast_key_t eid = podcast_model_queue_next(&g_podcast_app);
+    if (!podcast_key_valid(eid)) return;   /* 已在队列尾 */
+    player_switch_to(&g_podcast_app, eid);
+}
 /* ── 播放列表弹窗上下文 ──────────────────────────────────────────────────── */
 
 typedef struct {
@@ -443,6 +532,7 @@ typedef struct {
     lv_obj_t* cb_tracks;
     lv_obj_t* inp_time;
     lv_obj_t* inp_tracks;
+    lv_bottom_sheet_t* bs;
 } timer_radio_ctx_t;
 
 static void _set_input_enabled(lv_obj_t* inp, bool enabled) {
@@ -477,9 +567,23 @@ static void delete_radio_ctx_cb(lv_event_t* e) {
 }
 
 static void on_timer_confirm(lv_event_t* e) {
+    timer_radio_ctx_t* ctx = lv_event_get_user_data(e);
+    if (!ctx || !ctx->bs) return;
+
+    if (lv_obj_has_state(ctx->cb_time, LV_STATE_CHECKED)) {
+        podcast_controller_set_sleep_timer(&g_podcast_app, PODCAST_SLEEP_BY_TIME,
+                                           lv_num_input_get_value(ctx->inp_time));
+    } else if (lv_obj_has_state(ctx->cb_tracks, LV_STATE_CHECKED)) {
+        podcast_controller_set_sleep_timer(&g_podcast_app, PODCAST_SLEEP_BY_TRACKS,
+                                           lv_num_input_get_value(ctx->inp_tracks));
+    }
+
+    lv_bottom_sheet_close(ctx->bs);
+}
+
+static void on_timer_close(lv_event_t* e) {
     lv_bottom_sheet_t* bs = lv_event_get_user_data(e);
-    printf("[INF] Sleep timer confirmed\n"); fflush(stdout);
-    lv_bottom_sheet_close(bs);
+    if (bs) lv_bottom_sheet_close(bs);
 }
 
 static void on_timer(lv_event_t* e) {
@@ -492,6 +596,7 @@ static void on_timer(lv_event_t* e) {
 
     timer_radio_ctx_t* radio_ctx = malloc(sizeof(timer_radio_ctx_t));
     memset(radio_ctx, 0, sizeof(timer_radio_ctx_t));
+    radio_ctx->bs = bs;
 
     // ---- Stop by time (默认选中) ----
     lv_obj_t* row_time = lv_obj_create(content);
@@ -504,7 +609,7 @@ static void on_timer(lv_event_t* e) {
     lv_checkbox_set_text(radio_ctx->cb_time, tr(STR_STOP_BY_TIME));
     lv_obj_add_state(radio_ctx->cb_time, LV_STATE_CHECKED);
 
-    radio_ctx->inp_time = lv_number_input_create(row_time, NULL, 15, 5, tr(STR_MINUTES));
+    radio_ctx->inp_time = lv_number_input_create(row_time, NULL, 15, 5, tr(STR_MINUTES), 5);
     lv_num_input_set_height(radio_ctx->inp_time, 32);
     lv_obj_set_style_margin_top(radio_ctx->inp_time, 6, 0);
     lv_obj_set_style_pad_left(radio_ctx->inp_time, 16, 0);
@@ -519,7 +624,7 @@ static void on_timer(lv_event_t* e) {
     radio_ctx->cb_tracks = lv_checkbox_create(row_tracks);
     lv_checkbox_set_text(radio_ctx->cb_tracks, tr(STR_STOP_BY_TRACKS));
 
-    radio_ctx->inp_tracks = lv_number_input_create(row_tracks, NULL, 1, 1, tr(STR_TRACKS));
+    radio_ctx->inp_tracks = lv_number_input_create(row_tracks, NULL, 1, 1, tr(STR_TRACKS), 1);
 	lv_num_input_set_height(radio_ctx->inp_tracks, 32);
     lv_obj_set_style_margin_top(radio_ctx->inp_tracks, 6, 0);
     lv_obj_set_style_pad_left(radio_ctx->inp_tracks, 16, 0);
@@ -536,7 +641,17 @@ static void on_timer(lv_event_t* e) {
     lv_label_set_text(bl, tr(STR_CONFIRM));
     lv_obj_center(bl);
     lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_add_event_cb(btn, on_timer_confirm, LV_EVENT_CLICKED, bs);
+    lv_obj_add_event_cb(btn, on_timer_confirm, LV_EVENT_CLICKED, radio_ctx);
+
+    /* 关闭按钮 — 仅关闭弹窗，不设置任何定时停止 */
+    lv_obj_t* btn_close = lv_button_create(content);
+    lv_obj_set_size(btn_close, LV_PCT(100), 36);
+    lv_obj_set_style_bg_color(btn_close, lv_color_hex(0x9E9E9E), 0);
+    lv_obj_t* blc = lv_label_create(btn_close);
+    lv_label_set_text(blc, tr(STR_CLOSE));
+    lv_obj_center(blc);
+    lv_obj_set_style_text_color(blc, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_add_event_cb(btn_close, on_timer_close, LV_EVENT_CLICKED, bs);
 
     /* height: auto (LV_SIZE_CONTENT by default) */
 }
@@ -549,7 +664,15 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     /* Determine whether we came from a pushed page (channel or recently-played,
      * have user_data) or from the tab bar (no user_data). Only show the back
      * button when navigating from a pushed page so the user can return. */
-    bool from_channel = (user_data != NULL);
+    /* 上/下一首重建时保留原返回按钮状态；否则按是否推入页面判断。 */
+    bool from_channel;
+    if (s_track_switch_pending) {
+        from_channel = s_player_from_channel;
+        s_track_switch_pending = false;
+    } else {
+        from_channel = (user_data != NULL);
+    }
+    s_player_from_channel = from_channel;
 
     player_open_arg_t *arg = (player_open_arg_t *)user_data;
     podcast_key_t eid = PODCAST_KEY_NONE;
@@ -646,11 +769,10 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     lv_obj_set_style_text_font(ci, g_cjk_font, 0);
 
     // 歌名 — 固定宽度（与进度条等宽），超长横向循环滚动（同任务下载标题）
+    lv_obj_t* tn = NULL;
     {
         lv_point_t tsz;
         lv_text_get_size(&tsz, tname, g_cjk_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-        int32_t screen_w = lv_display_get_horizontal_resolution(lv_display_get_default());
-        int32_t title_w  = screen_w * 85 / 100;   /* = LV_PCT(85)，与进度条等宽 */
 
         lv_obj_t* tn_box = lv_obj_create(main);
         lv_obj_set_size(tn_box, LV_PCT(85), tsz.y > 0 ? tsz.y : 24);
@@ -661,28 +783,9 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
         lv_obj_clear_flag(tn_box, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_clear_flag(tn_box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);   /* 裁剪超出的标题文本 */
 
-        lv_obj_t* tn = lv_label_create(tn_box);
-        lv_label_set_text(tn, tname);
+        tn = lv_label_create(tn_box);
         lv_obj_set_style_text_font(tn, g_cjk_font, 0);
-
-        /* 标题过长 → 横向滚动到尾部展示完整标题，停 2s 后回到起点循环 */
-        if (tsz.x > title_w) {
-            lv_obj_align(tn, LV_ALIGN_LEFT_MID, 0, 0);
-            int32_t scroll_end = title_w - tsz.x;       /* 负值：向左滚动 */
-            uint32_t dur = (uint32_t)(-scroll_end) * 12; /* ~12 ms/px */
-            if (dur < 800) dur = 800;
-            lv_anim_t a;
-            lv_anim_init(&a);
-            lv_anim_set_var(&a, tn);
-            lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_x);
-            lv_anim_set_values(&a, 0, scroll_end);
-            lv_anim_set_duration(&a, dur);
-            lv_anim_set_repeat_delay(&a, 2000);
-            lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-            lv_anim_start(&a);
-        } else {
-            lv_obj_align(tn, LV_ALIGN_CENTER, 0, 0);
-        }
+        player_set_title(tn, tname);
     }
 
     // 歌手
@@ -697,6 +800,8 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     pctx->duration  = duration;
     pctx->episode_id = eid;
     pctx->channel_id = ep ? ep->channel_id : PODCAST_KEY_NONE;
+    pctx->title_label  = tn;
+    pctx->artist_label = ta;
 
     /* Restore saved position if resuming (episode flow only — raw-path resume is
      * handled inside audio_player via play_history byte offset, not here). */

@@ -12,6 +12,7 @@ typedef struct {
     lv_obj_t * btn_plus;
     lv_obj_t * btn_minus;
     int step;
+    int min;
     int current_val;
     lv_coord_t item_h;
     bool updating;  /* 防重入标志 */
@@ -30,7 +31,7 @@ static void step_btn_event_cb(lv_event_t * e) {
     if (!ctx) return;
     int delta = (target == ctx->btn_plus) ? ctx->step : -(ctx->step);
     ctx->current_val += delta;
-    if (ctx->current_val < 0) ctx->current_val = 0;
+    if (ctx->current_val < ctx->min) ctx->current_val = ctx->min;
     if (ctx->ta) {
         char buf[16]; snprintf(buf, sizeof(buf), "%d", ctx->current_val);
         ctx->updating = true;
@@ -47,7 +48,11 @@ static void ta_event_cb(lv_event_t * e) {
     const char * txt = lv_textarea_get_text(ctx->ta);
     if (!txt || !txt[0]) return;
     int val = atoi(txt);
-    if (val < 0) { val = 0; lv_textarea_set_text(ctx->ta, "0"); }
+    if (val < ctx->min) {
+        val = ctx->min;
+        char buf[16]; snprintf(buf, sizeof(buf), "%d", val);
+        lv_textarea_set_text(ctx->ta, buf);
+    }
     ctx->current_val = val;
     notify_value_changed(ctx, val);
 }
@@ -57,11 +62,12 @@ static void component_delete_cb(lv_event_t * e) {
     if (ctx) lv_free(ctx);
 }
 
-lv_obj_t * lv_number_input_create(lv_obj_t * parent, const char * title, int initial_val, int step, const char * unit) {
+lv_obj_t * lv_number_input_create(lv_obj_t * parent, const char * title, int initial_val, int step, const char * unit, int min) {
     lv_num_input_ctx_t * ctx = lv_malloc(sizeof(lv_num_input_ctx_t));
     if (!ctx) return NULL;
     ctx->step = step;
-    ctx->current_val = initial_val;
+    ctx->min = min;
+    ctx->current_val = initial_val < min ? min : initial_val;
     ctx->item_h = 40; // 默认高度
     ctx->updating = false;
 
@@ -103,7 +109,7 @@ lv_obj_t * lv_number_input_create(lv_obj_t * parent, const char * title, int ini
     lv_obj_set_style_width(ctx->ta, 0, LV_PART_CURSOR);
     lv_obj_set_style_pad_all(ctx->ta, 0, LV_PART_CURSOR);
 
-    char buf[16]; snprintf(buf, sizeof(buf), "%d", initial_val);
+    char buf[16]; snprintf(buf, sizeof(buf), "%d", ctx->current_val);
     lv_textarea_set_text(ctx->ta, buf);
     lv_obj_add_event_cb(ctx->ta, ta_event_cb, LV_EVENT_READY, ctx);
 
@@ -125,16 +131,26 @@ lv_obj_t * lv_number_input_create(lv_obj_t * parent, const char * title, int ini
     return ctx->main_cont;
 }
 
-void lv_num_input_set_height(lv_obj_t * obj, lv_coord_t h) {
-    if (!obj) return;
-    lv_num_input_ctx_t * ctx = NULL;
+static lv_num_input_ctx_t * find_ctx(lv_obj_t * obj) {
+    if (!obj) return NULL;
     uint32_t n = lv_obj_get_event_count(obj);
-    for (uint32_t i = 0; i < n && !ctx; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         lv_event_dsc_t * dsc = lv_obj_get_event_dsc(obj, i);
         if (!dsc) continue;
         if (lv_event_dsc_get_cb(dsc) == ctx_store_cb)
-            ctx = lv_event_dsc_get_user_data(dsc);
+            return lv_event_dsc_get_user_data(dsc);
     }
+    return NULL;
+}
+
+int lv_num_input_get_value(lv_obj_t * obj) {
+    lv_num_input_ctx_t * ctx = find_ctx(obj);
+    return ctx ? ctx->current_val : 0;
+}
+
+void lv_num_input_set_height(lv_obj_t * obj, lv_coord_t h) {
+    if (!obj) return;
+    lv_num_input_ctx_t * ctx = find_ctx(obj);
     if (!ctx) return;
     ctx->item_h = h;
 

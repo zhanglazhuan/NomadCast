@@ -22,6 +22,12 @@ install_env.sh
 start.sh
 restart.sh
 stop.sh
+scripts/sync_to_server.py
+
+# ── 运行时数据（账号/黑名单，运行时写入，不进 git） ──
+accounts.json
+blacklist.json
+device_blacklist.json
 
 # ── OS 垃圾文件 ──
 .DS_Store

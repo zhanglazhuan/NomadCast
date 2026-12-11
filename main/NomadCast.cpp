@@ -367,8 +367,8 @@ static void on_key_event(input_event_t event, void *data)
         ESP_LOGI(TAG, "KEY: Play/Pause");
         app_event_fire(APP_EVENT_KEY_PLAY_PAUSE, NULL);
         break;
-    case INPUT_EVENT_PREV_TRACK:    ESP_LOGI(TAG, "KEY: Prev track");  break;
-    case INPUT_EVENT_NEXT_TRACK:    ESP_LOGI(TAG, "KEY: Next track");  break;
+    case INPUT_EVENT_PREV_TRACK:    ESP_LOGI(TAG, "KEY: Prev track");  app_event_fire(APP_EVENT_KEY_PREV_TRACK, NULL); break;
+    case INPUT_EVENT_NEXT_TRACK:    ESP_LOGI(TAG, "KEY: Next track");  app_event_fire(APP_EVENT_KEY_NEXT_TRACK, NULL); break;
     case INPUT_EVENT_SCREEN_TOGGLE: ESP_LOGI(TAG, "KEY: Screen toggle"); break;
     case INPUT_EVENT_POWER_OFF:     power_off(); break;
     }

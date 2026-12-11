@@ -74,6 +74,8 @@ static void on_app_event(app_event_t event, const void *data)
     case APP_EVENT_KEY_PLAY_PAUSE:
     case APP_EVENT_KEY_VOL_UP:
     case APP_EVENT_KEY_VOL_DOWN:
+    case APP_EVENT_KEY_PREV_TRACK:
+    case APP_EVENT_KEY_NEXT_TRACK:
         /* Physical keys — status bar has no reaction. */
         break;
     case APP_EVENT_WEATHER_UPDATED:

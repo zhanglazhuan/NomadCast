@@ -44,6 +44,7 @@ static const char *TAG = "podcast_ctrl";
 
 /* Forward decls (defined below their first use in the download worker). */
 static void dl_scratch_path(const char *aac_path, char *out, int out_sz);
+static void ctl_sleep_timer_cb(lv_timer_t *t);
 
 /* ══════════════════════════════════════════════════════════════════════════
  * Controller private context — allocated on init, freed on deinit.
@@ -114,6 +115,12 @@ typedef struct PodcastCtrlCtx {
     DownloadCtx dl;
     /* Artwork download worker */
     ArtworkCtx art;
+    /* Sleep timer (player stop popup) */
+    podcast_sleep_mode_t sleep_mode;     /* PODCAST_SLEEP_* */
+    int           sleep_tracks_left;     /* BY_TRACKS: episodes remaining before stop */
+    int64_t       sleep_deadline_us;     /* BY_TIME: absolute esp_timer deadline */
+    bool          sleep_was_playing;     /* edge detection for natural end */
+    lv_timer_t   *sleep_timer;           /* periodic owner-task poll */
 } PodcastCtrlCtx;
 
 static _Atomic bool s_storage_suspended;
@@ -340,6 +347,10 @@ static void on_wifi_event(app_event_t event, const void *data)
         dl_resume_pending(&g_podcast_app);
     } else if (event == APP_EVENT_KEY_PLAY_PAUSE) {
         podcast_controller_toggle_play_pause(&g_podcast_app);
+    } else if (event == APP_EVENT_KEY_NEXT_TRACK) {
+        podcast_controller_play_next(&g_podcast_app);
+    } else if (event == APP_EVENT_KEY_PREV_TRACK) {
+        podcast_controller_play_prev(&g_podcast_app);
     } else if (event == APP_EVENT_COUNTRY_CHANGED) {
         /* Region changed — the chart cache is keyed without country and lives
          * 15 min, so drop it and reset to IDLE; the network page re-fetches on
@@ -434,6 +445,10 @@ void podcast_controller_init(struct PodcastApp *app) {
 
     /* Auto power-off must not fire while playback or a download is active. */
     sleep_monitor_set_power_off_check(ctl_auto_power_off_allowed);
+
+    /* Periodic owner-task poll: drives the stop-popup sleep timer and the
+     * natural-end detection (auto-advance / stop) independent of the player page. */
+    ctx->sleep_timer = lv_timer_create(ctl_sleep_timer_cb, 500, NULL);
 }
 
 bool podcast_controller_deinit(struct PodcastApp *app) {
@@ -442,6 +457,7 @@ bool podcast_controller_deinit(struct PodcastApp *app) {
     app_event_unregister(on_wifi_event);
     http_client_cancel_pending();
     if (ctx) {
+        if (ctx->sleep_timer) { lv_timer_delete(ctx->sleep_timer); ctx->sleep_timer = NULL; }
         __atomic_store_n(&ctx->rss_running, false, __ATOMIC_RELEASE);
         __atomic_store_n(&ctx->dl.running, false, __ATOMIC_RELEASE);
         __atomic_store_n(&ctx->art.running, false, __ATOMIC_RELEASE);
@@ -1377,8 +1393,34 @@ void podcast_controller_play_episode(struct PodcastApp *app, podcast_key_t eid) 
     podcast_controller_media_for_episode(app, eid, media, sizeof(media));
     if (!media[0]) return;
 
-    podcast_key_t ids[1] = {eid};
-    if(!podcast_key_equal(podcast_model_queue_current(app),eid)&&!podcast_model_set_queue(app,ids,1))return;
+    /* If the queue isn't already positioned on this episode, set it up from the
+     * episode's channel list so prev/next walk the list's adjacent episodes.
+     * (A prior "play selected" / "play channel" already positioned the queue here,
+     * so its explicit selection is left untouched.) The channel page is paginated,
+     * so this walks the currently-loaded page — the list the user actually saw. */
+    if (!podcast_key_equal(podcast_model_queue_current(app), eid)) {
+        int n = 0;
+        const Episode **eps = podcast_model_get_episodes_by_channel(app, ep->channel_id, &n);
+        bool queued = false;
+        if (eps && n > 0) {
+            podcast_key_t *ids = malloc(sizeof(*ids) * (size_t)n);
+            if (ids) {
+                int idx = -1;
+                for (int i = 0; i < n; i++) {
+                    ids[i] = eps[i]->id;
+                    if (podcast_key_equal(ids[i], eid)) idx = i;
+                }
+                if (idx >= 0) queued = podcast_model_set_queue_at(app, ids, n, idx);
+                free(ids);
+            }
+            free((void *)eps);
+        }
+        if (!queued) {
+            /* Fallback: single-item queue when the channel list is unavailable. */
+            podcast_key_t ids[1] = {eid};
+            if (!podcast_model_set_queue(app, ids, 1)) return;
+        }
+    }
 
     /* A local file is played as-is — never fall back to the network. If it's
      * empty/missing (e.g. a download that failed), surface a clear error instead
@@ -1407,6 +1449,57 @@ void podcast_controller_play_channel(struct PodcastApp *app, podcast_key_t cid) 
     if(!saved)return;
     podcast_model_set_playing(app, true);
     podcast_controller_play_episode(app, podcast_model_queue_current(app));
+}
+
+/* Physical prev/next keys — walk the playback queue the same way the on-screen
+ * buttons do. queue_next/prev already advance current_episode_id, so the player
+ * page's position poll picks up the new track and refreshes its title/artist. */
+void podcast_controller_play_next(struct PodcastApp *app) {
+    if (!app) return;
+    podcast_key_t eid = podcast_model_queue_next(app);
+    if (!podcast_key_valid(eid)) return;   /* 已在队列尾 */
+    podcast_controller_play_episode(app, eid);
+}
+
+void podcast_controller_play_prev(struct PodcastApp *app) {
+    if (!app) return;
+    podcast_key_t eid = podcast_model_queue_prev(app);
+    if (!podcast_key_valid(eid)) return;   /* 已在队列头 */
+    podcast_controller_play_episode(app, eid);
+}
+
+/* ── Sleep timer (player stop popup) ─────────────────────────────────────── */
+
+static void ctl_sleep_timer_cb(lv_timer_t *t) {
+    (void)t;
+    podcast_controller_poll(&g_podcast_app);
+}
+
+void podcast_controller_set_sleep_timer(struct PodcastApp *app,
+                                        podcast_sleep_mode_t mode, int value) {
+    PodcastCtrlCtx *ctx = ctl_ctx(app);
+    if (!ctx) return;
+    if (mode == PODCAST_SLEEP_OFF || value <= 0) {
+        podcast_controller_cancel_sleep_timer(app);
+        return;
+    }
+    ctx->sleep_mode = mode;
+    if (mode == PODCAST_SLEEP_BY_TIME) {
+        ctx->sleep_deadline_us = esp_timer_get_time() + (int64_t)value * 60 * 1000000LL;
+    } else {
+        ctx->sleep_tracks_left = value;
+    }
+    ctx->sleep_was_playing = hal_audio_is_playing();
+    ESP_LOGI(TAG, "sleep timer armed: mode=%d value=%d", (int)mode, value);
+    lv_toast_show(tr(STR_SLEEP_TIMER_SET), 1500);
+}
+
+void podcast_controller_cancel_sleep_timer(struct PodcastApp *app) {
+    PodcastCtrlCtx *ctx = ctl_ctx(app);
+    if (!ctx) return;
+    ctx->sleep_mode = PODCAST_SLEEP_OFF;
+    ctx->sleep_tracks_left = 0;
+    ctx->sleep_deadline_us = 0;
 }
 
 /* ── Download API ─────────────────────────────────────────────────────── */
@@ -1546,7 +1639,50 @@ local_content_state_t podcast_controller_check_local_content(struct PodcastApp *
     return sd ? (has ? LOCAL_HAS_CONTENT : LOCAL_NO_CONTENT) : LOCAL_SD_MISSING;
 }
 
-void podcast_controller_poll(struct PodcastApp *a) { (void)a; }
+void podcast_controller_poll(struct PodcastApp *app) {
+    if (!app) return;
+    PodcastCtrlCtx *ctx = ctl_ctx(app);
+    if (!ctx) return;
+
+    bool now_playing = hal_audio_is_playing();
+    bool ended = ctx->sleep_was_playing && !now_playing;   /* true→false edge */
+    ctx->sleep_was_playing = now_playing;
+
+    /* BY_TIME: the clock ran out while audio was still running. */
+    if (ctx->sleep_mode == PODCAST_SLEEP_BY_TIME &&
+        esp_timer_get_time() >= ctx->sleep_deadline_us) {
+        hal_audio_stop();
+        podcast_model_set_playing(app, false);
+        ctx->sleep_mode = PODCAST_SLEEP_OFF;
+        lv_toast_show(tr(STR_SLEEP_TIMER_STOPPED), 2000);
+        return;
+    }
+
+    /* Natural end (not a pause — the model still believed it was playing).
+     * The edge guard keeps a newly-started track's brief is_playing gap from
+     * being mistaken for the previous track ending. */
+    if (!ended || !podcast_model_is_playing(app)) return;
+
+    if (ctx->sleep_mode == PODCAST_SLEEP_BY_TRACKS && ctx->sleep_tracks_left > 0) {
+        ctx->sleep_tracks_left--;              /* the current episode finished */
+        if (ctx->sleep_tracks_left > 0) {
+            podcast_key_t eid = podcast_model_queue_next(app);
+            if (podcast_key_valid(eid)) {
+                podcast_controller_play_episode(app, eid);
+                return;
+            }
+        }
+        podcast_model_set_playing(app, false);
+        ctx->sleep_mode = PODCAST_SLEEP_OFF;
+        lv_toast_show(tr(STR_SLEEP_TIMER_STOPPED), 2000);
+        return;
+    }
+
+    /* No auto-advance: a natural end just stops (BY_TIME track ended early). */
+    podcast_model_set_playing(app, false);
+    if (ctx->sleep_mode == PODCAST_SLEEP_BY_TIME)
+        ctx->sleep_mode = PODCAST_SLEEP_OFF;
+}
 
 /* Delete a channel's local audio files on SD card + metadata.
  * Called from the Local page when user left-swipes a channel and confirms. */

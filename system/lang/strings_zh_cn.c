@@ -312,4 +312,14 @@ const char *const strings_zh_cn[STR_COUNT] = {
     "电池电量低于 15%，请及时充电。",
     "电池电量低于 5%，即将关机。\n正在保存播放进度，请充电后开机。",
     "电池电量低，请充电后开机…",
+
+    /* Podcast — player sleep timer (stop popup) */
+    "关闭",
+    "定时停止已设置",
+    "已停止播放",
+
+    /* Player — loop mode */
+    "顺序播放",
+    "单曲循环",
+    "播放列表已结束",
 };

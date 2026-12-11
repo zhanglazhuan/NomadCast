@@ -312,4 +312,14 @@ const char *const strings_en[STR_COUNT] = {
     "Battery below 15%. Please charge soon.",
     "Battery below 5%. Shutting down.\nSaving playback progress. Please charge before turning on.",
     "Battery too low. Please charge before turning on...",
+
+    /* Podcast — player sleep timer (stop popup) */
+    "Close",
+    "Sleep timer set",
+    "Playback stopped",
+
+    /* Player — loop mode */
+    "Sequential",
+    "Repeat one",
+    "End of list",
 };
