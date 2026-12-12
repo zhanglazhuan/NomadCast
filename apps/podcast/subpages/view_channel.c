@@ -27,12 +27,12 @@
 extern PodcastApp g_podcast_app;
 extern const lv_image_dsc_t ic_info;
 
-/* Local episode list sort modes. 默认正序 = network feed order (default). */
+/* Local episode list sort modes. Default ascending = network feed order (default). */
 typedef enum {
-    SORT_ASC = 0,    /* 默认正序 — match the network episode list order */
-    SORT_DESC,       /* 默认反序 — reverse of the network order */
-    SORT_NEWEST,     /* 最新下载 — newest download first */
-    SORT_OLDEST,     /* 最早下载 — oldest download first */
+    SORT_ASC = 0,    /* default ascending — match the network episode list order */
+    SORT_DESC,       /* default descending — reverse of the network order */
+    SORT_NEWEST,     /* newest download — newest download first */
+    SORT_OLDEST,     /* oldest download — oldest download first */
 } local_sort_mode_t;
 
 typedef struct {
@@ -687,9 +687,9 @@ static void on_sort_clicked(lv_event_t *e) {
     }
 }
 
-/* ── Bottom action bar (选中数 | spacer | Download | Play) ──
- * 浮动吸底图层：挂在 page.screen 上、FLOATING 浮动、吸底对齐，浮在列表之上。
- * (与 view_download_task.c 的 build_action_bar 结构保持一致。) */
+/* ── Bottom action bar (selected count | spacer | Download | Play) ──
+ * Floating bottom-anchored layer: attached to page.screen, FLOATING, bottom-aligned, floating above the list.
+ * (Same structure as build_action_bar in view_download_task.c.) */
 static lv_obj_t *build_action_bar(lv_obj_t *parent, ChannelPageCtx *ctx, podcast_key_t channel_id) {
     lv_obj_t *bar = lv_obj_create(parent);
     lv_obj_set_size(bar, LV_PCT(100), 40);
@@ -709,19 +709,19 @@ static lv_obj_t *build_action_bar(lv_obj_t *parent, ChannelPageCtx *ctx, podcast
     lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, 0);
     ctx->action_bar = bar;
 
-    /* 选中计数 */
+    /* Selected count */
     ctx->sel_label = lv_label_create(bar);
     lv_obj_set_width(ctx->sel_label, 30);
     lv_label_set_text(ctx->sel_label, "0");
     lv_obj_set_style_text_align(ctx->sel_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(ctx->sel_label, lv_color_hex(0x1976D2), 0);
 
-    /* 弹性空白 */
+    /* Flexible spacer */
     lv_obj_t *sp = lv_obj_create(bar);
     lv_obj_remove_style_all(sp);
     lv_obj_set_flex_grow(sp, 1);
 
-    /* Download 按钮 — 本地频道下换成灰色 Delete 按钮 */
+    /* Download button — swapped for a gray Delete button on a local channel */
     lv_obj_t *da = lv_button_create(bar);
     lv_obj_set_size(da, 80, 28);
     lv_obj_set_style_bg_color(da,
@@ -734,7 +734,7 @@ static lv_obj_t *build_action_bar(lv_obj_t *parent, ChannelPageCtx *ctx, podcast
         ctx->is_local ? on_delete_selected_clicked : on_download_clicked,
         LV_EVENT_CLICKED, ctx);
 
-    /* Play 按钮 */
+    /* Play button */
     lv_obj_t *pa = lv_button_create(bar);
     lv_obj_set_size(pa, 80, 28);
     lv_obj_set_style_bg_color(pa, lv_color_hex(0x1976D2), 0);
@@ -911,7 +911,7 @@ static lv_obj_t *build_channel_page(struct PodcastApp *app, void *user_data) {
 
     /* ── Build episode list ── */
     if (local_view) {
-        ctx->sort_mode = SORT_ASC;   /* default: 默认正序 = network feed order */
+        ctx->sort_mode = SORT_ASC;   /* default: ascending = network feed order */
         render_local_list(ctx);
     } else {
         /* Network channel — async fetch page 0 (already triggered above), then

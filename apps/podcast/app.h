@@ -3,7 +3,7 @@
 
 #include <lvgl.h>
 
-// 前向声明
+// Forward declarations
 struct PodcastView;
 struct PodcastModel;
 struct PodcastController;

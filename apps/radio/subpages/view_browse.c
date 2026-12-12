@@ -29,7 +29,7 @@ static BrowseCtx *g_active_browse_ctx = NULL;
 
 static void browse_render_body(BrowseCtx *ctx);
 
-/* ── 键盘显隐 ─────────────────────────────────────────────────────────── */
+/* ── Keyboard show/hide ─────────────────────────────────────────────────────────── */
 
 static bool pt_in_area(const lv_point_t *pt, const lv_area_t *a) {
     return pt->x >= a->x1 && pt->x <= a->x2 && pt->y >= a->y1 && pt->y <= a->y2;
@@ -81,7 +81,7 @@ static void indev_press_filter(lv_event_t *e) {
     hide_keyboard(ctx);
 }
 
-/* ── 键盘中英切换 ──────────────────────────────────────────────────────── */
+/* ── Keyboard Chinese/English toggle ──────────────────────────────────────────────────────── */
 
 #define KB_LANG_BTN "中/EN"
 #define KB_POP(w)   (LV_BUTTONMATRIX_CTRL_POPOVER | (w))
@@ -123,7 +123,7 @@ static void on_kb_lang(lv_event_t *e) {
     }
 }
 
-/* ── 事件处理 ──────────────────────────────────────────────────────────── */
+/* ── Event handling ──────────────────────────────────────────────────────────── */
 
 static bool matches_query(const char *name, const char *q) {
     if (!q || !q[0]) return true;
@@ -177,7 +177,7 @@ static void on_retry(lv_event_t *e) {
     radio_controller_load_regions(&g_radio_app);
 }
 
-/* ── 列表/状态渲染 ─────────────────────────────────────────────────────── */
+/* ── List / status rendering ─────────────────────────────────────────────────────── */
 
 static void add_status_label(BrowseCtx *ctx, const char *text) {
     lv_obj_t *lbl = lv_label_create(ctx->body);

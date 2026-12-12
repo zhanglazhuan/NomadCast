@@ -1,12 +1,12 @@
 /**
  * @file view_login.c
- * @brief 登录页 — Name / Password / Confirm Password / 协议勾选 / Login 按钮
+ * @brief Login page — Name / Password / Confirm Password / agreement checkbox / Login button
  *
- * 键盘行为：
- *   - 点击输入框 → 弹出键盘
- *   - 点击非输入框区域 → 输入框失焦 → 隐藏键盘
- *   - 点击键盘左下角模式键 → 切换键盘模式
- *   - 再点击另一个输入框 → 键盘切换到该输入框
+ * Keyboard behavior:
+ *   - Tap an input box → pop up the keyboard
+ *   - Tap outside the input boxes → the box loses focus → hide the keyboard
+ *   - Tap the keyboard's bottom-left mode key → switch keyboard mode
+ *   - Tap another input box → keyboard switches to that box
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +21,7 @@
 
 extern PodcastApp g_podcast_app;
 
-/* ── 表单上下文 ────────────────────────────────────────────────────────── */
+/* ── Form context ──────────────────────────────────────────────────────── */
 
 typedef struct {
     lv_obj_t* name_input;
@@ -33,10 +33,10 @@ typedef struct {
     login_mode_t mode;         /* LOGIN or REGISTER */
 } LoginFormCtx;
 
-/* 全局上下文 — indev filter 需要访问 */
+/* Global context — the indev filter needs access */
 static LoginFormCtx *g_active_login_ctx = NULL;
 
-/* ── 键盘显隐 ─────────────────────────────────────────────────────────── */
+/* ── Keyboard show/hide ────────────────────────────────────────────────── */
 
 static void hide_keyboard(LoginFormCtx *ctx) {
     if (!ctx || !ctx->kb) return;
@@ -49,7 +49,7 @@ static void attach_keyboard(LoginFormCtx *ctx, lv_obj_t *ta, lv_obj_t *cont) {
     lv_keyboard_set_textarea(ctx->kb, ta);
 }
 
-/* ── indev 触摸过滤器 — 隐藏键盘，不参与 show（show 由 focus 处理） ───── */
+/* ── indev touch filter — hides the keyboard, doesn't handle show (show is handled by focus) ── */
 
 static void indev_press_filter(lv_event_t *e) {
     LoginFormCtx *ctx = g_active_login_ctx;
@@ -59,7 +59,7 @@ static void indev_press_filter(lv_event_t *e) {
     lv_point_t pt;
     lv_indev_get_point(lv_event_get_target(e), &pt);
 
-    /* 点在键盘区域内 → 检测左下角和右下角 */
+    /* Tap inside the keyboard area → check bottom-left and bottom-right */
     lv_area_t kb_area;
     lv_obj_get_coords(ctx->kb, &kb_area);
     if (pt.x >= kb_area.x1 && pt.x <= kb_area.x2 &&
@@ -67,15 +67,15 @@ static void indev_press_filter(lv_event_t *e) {
         int kb_w = kb_area.x2 - kb_area.x1;
         int kb_h = kb_area.y2 - kb_area.y1;
 
-        /* 左下角 — 隐藏键盘 */
+        /* Bottom-left — hide keyboard */
         if (pt.x < kb_area.x1 + kb_w / 4 && pt.y > kb_area.y2 - kb_h / 4) {
             hide_keyboard(ctx);
         }
-        /* 右下角 ✓ — 由 LV_EVENT_READY 处理，不在这里重复 */
+        /* Bottom-right ✓ — handled by LV_EVENT_READY, not repeated here */
         return;
     }
 
-    /* 点在 textarea 上 — 由 focus 事件处理，这里不干预 */
+    /* Tap on a textarea — handled by the focus event, don't interfere here */
     lv_obj_t *tas[3] = { ctx->name_input, ctx->pwd_input, ctx->cpwd_input };
     for (int i = 0; i < 3; i++) {
         lv_area_t ta_area;
@@ -84,11 +84,11 @@ static void indev_press_filter(lv_event_t *e) {
             pt.y >= ta_area.y1 && pt.y <= ta_area.y2) return;
     }
 
-    /* 点在上述以外区域 → 隐藏键盘 */
+    /* Tap anywhere else → hide keyboard */
     hide_keyboard(ctx);
 }
 
-/* ── textarea 事件 ────────────────────────────────────────────────────── */
+/* ── Textarea events ───────────────────────────────────────────────────── */
 
 static void on_ta_focused(lv_event_t *e) {
     LoginFormCtx *ctx = lv_event_get_user_data(e);
@@ -102,7 +102,7 @@ static void on_ta_defocused(lv_event_t *e) {
     lv_obj_add_flag(ctx->kb, LV_OBJ_FLAG_HIDDEN);
 }
 
-/* ── 键盘 OK 键 → 切到下一个输入框 ────────────────────────────────────── */
+/* ── Keyboard OK key → advance to the next input box ───────────────────── */
 
 static void on_ta_ready(lv_event_t *e) {
     LoginFormCtx *ctx = lv_event_get_user_data(e);
@@ -120,7 +120,7 @@ static void on_ta_ready(lv_event_t *e) {
     }
 }
 
-/* ── 登录按钮 ──────────────────────────────────────────────────────────── */
+/* ── Login button ──────────────────────────────────────────────────────── */
 
 static void on_login_btn_clicked(lv_event_t* e) {
     LoginFormCtx* ctx = lv_event_get_user_data(e);
@@ -149,7 +149,7 @@ static void on_login_btn_clicked(lv_event_t* e) {
     }
 }
 
-/* ── 页面销毁 ──────────────────────────────────────────────────────────── */
+/* ── Page teardown ─────────────────────────────────────────────────────── */
 
 static void ctx_cleanup(lv_event_t *e) {
     LoginFormCtx *ctx = lv_event_get_user_data(e);
@@ -161,7 +161,7 @@ static void ctx_cleanup(lv_event_t *e) {
     if (ctx) free(ctx);
 }
 
-/* ── 单行输入框 ────────────────────────────────────────────────────────── */
+/* ── Single-line input box ─────────────────────────────────────────────── */
 
 static lv_obj_t* create_text_input(lv_obj_t* parent, const char* placeholder,
                                    bool is_password, LoginFormCtx* ctx) {
@@ -187,7 +187,7 @@ static lv_obj_t* create_text_input(lv_obj_t* parent, const char* placeholder,
     return ta;
 }
 
-/* ── 页面构建 ──────────────────────────────────────────────────────────── */
+/* ── Page build ────────────────────────────────────────────────────────── */
 
 static lv_obj_t* build_login_page(struct PodcastApp* app, void* user_data) {
     login_mode_t mode = (login_mode_t)(uintptr_t)user_data;
@@ -200,7 +200,7 @@ static lv_obj_t* build_login_page(struct PodcastApp* app, void* user_data) {
     lv_obj_set_style_bg_color(page.container, lv_color_hex(0xF5F5F5), 0);
     lv_obj_set_style_pad_all(page.container, 12, 0);
     lv_obj_set_style_pad_row(page.container, 6, 0);
-    /* Register 模式字段多、超出视口，允许纵向滚动，否则底部 Login 按钮被截断 */
+    /* Register mode has more fields and overflows the viewport, so allow vertical scrolling; otherwise the bottom Login button is clipped */
     lv_obj_set_scroll_dir(page.container, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(page.container, LV_SCROLLBAR_MODE_AUTO);
 
@@ -235,12 +235,12 @@ static lv_obj_t* build_login_page(struct PodcastApp* app, void* user_data) {
         lv_obj_add_flag(ctx->cpwd_input,   LV_OBJ_FLAG_HIDDEN);
     }
 
-    /* 协议勾选 */
+    /* Agreement checkbox */
     ctx->agree_cb = lv_checkbox_create(page.container);
     lv_checkbox_set_text(ctx->agree_cb, tr(STR_AGREE_TERMS));
     lv_obj_set_style_pad_all(ctx->agree_cb, 0, 0);
 
-    /* Login 按钮 */
+    /* Login button */
     lv_obj_t* login_btn = lv_button_create(page.container);
     lv_obj_set_size(login_btn, LV_PCT(100), 48);
     lv_obj_set_style_bg_color(login_btn, lv_color_hex(0x1976D2), 0);
@@ -254,18 +254,19 @@ static lv_obj_t* build_login_page(struct PodcastApp* app, void* user_data) {
     lv_obj_set_style_text_color(login_label, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_text_font(login_label, g_cjk_font, 0);
 
-    /* 键盘 (floating, 初始隐藏, 三个输入框共享) */
+    /* Keyboard (floating, initially hidden, shared by the three input boxes) */
     lv_obj_t* kb = lv_keyboard_create(page.screen);
     lv_obj_add_flag(kb, LV_OBJ_FLAG_FLOATING);
     lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
     ctx->kb = kb;
 
-    /* indev 级别触摸过滤:
-     *   - 点键盘左下角 → 隐藏键盘
-     *   - 点键盘右下角 → 切到下一个输入框
-     *   - 点键盘/输入框以外 → 隐藏键盘
-     * 不处理 show（show 由 LV_EVENT_FOCUSED 负责），避免干扰键盘按键。 */
+    /* indev-level touch filter:
+     *   - Tap keyboard bottom-left → hide keyboard
+     *   - Tap keyboard bottom-right → advance to the next input box
+     *   - Tap outside the keyboard/input boxes → hide keyboard
+     * Does not handle show (show is handled by LV_EVENT_FOCUSED) to avoid
+     * interfering with keyboard key presses. */
     g_active_login_ctx = ctx;
     lv_indev_t* indev = lv_indev_active();
     if (indev) lv_indev_add_event_cb(indev, indev_press_filter, LV_EVENT_PRESSED, NULL);

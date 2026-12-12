@@ -3,7 +3,7 @@
  * @brief Channel card — two-row layout.
  *
  *   ┌──────────────────────────────────────────┐
- *   │ [cover 60x60]  title title title (≤3行) │  ← top: cover + title
+ *   │ [cover 60x60]  title title title (≤3 lines) │  ← top: cover + title
  *   │                title title...            │     (wrap; ellipsis if >3 lines)
  *   ├──────────────────────────────────────────┤
  *   │ 12 episodes                 2024-03-15   │  ← bottom: count (left) + time (right)

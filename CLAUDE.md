@@ -47,6 +47,16 @@ PSRAM via `xTaskCreateRestrictedPinnedToCore()`, an MPU-restricted API that ESP-
 softvol / i2s element tasks fail to create (`Not found right xTaskCreateRestrictedPinnedToCore`)
 and local playback hangs. Re-apply if `vendor/esp-adf` is re-synced upstream.
 
+**MP3 decoder symbol rename (vendored binary patch)**: the radio decoder
+(`system/audio_player/stream_decoder.c`) routes HTTP AAC/TS/MP3 through the new
+`esp_audio_codec` framework. Its `esp_mp3_dec` (in `libesp_audio_codec.a` → `esp_mp3_dec.c.obj`)
+defines Helix `mp3dec_init`/`mp3dec_decode_frame`, which collide with ADF's classic Helix MP3
+decoder (`libesp_processing.a` → `mp3_decoder.c.obj`, still linked because `create_decoder()` is
+kept for local MP3/MP4). Fixed by renaming the two symbols inside the archive with
+`xtensa-esp32s3-elf-objcopy --redefine-sym mp3dec_init=espc_mp3dec_init --redefine-sym mp3dec_decode_frame=espc_mp3dec_decode_frame`
+on `esp_mp3_dec.c.obj` (the object both defines and references them, so no other object is affected;
+a `.orig` backup sits next to the archive). Re-apply if `vendor/esp-adf` is re-synced upstream.
+
 ## Directory Structure
 
 ```

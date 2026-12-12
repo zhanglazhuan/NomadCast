@@ -4,15 +4,17 @@
 #include <lvgl.h>
 
 /**
- * @brief 底部 Home 指示条 (iPhone 风格黑色中央横条)
+ * @brief Bottom Home indicator bar (iPhone-style black center bar)
  *
- * 在每个应用主界面底部创建一个居中的黑色圆角横条, 作为「上滑退出」手势的
- * 视觉提示。纯装饰、不拦截触摸 (clickable/scrollable 均已清除), 因此上滑手势
- * 仍由全局 launcher_gesture 处理。创建为 FLOATING 使其脱离父容器 flex 布局,
- * 始终对齐到父对象 (通常是 page.screen) 底部中央。
+ * Creates a centered black rounded bar at the bottom of each app's main screen
+ * as a visual cue for the "swipe-up to exit" gesture. Purely decorative and
+ * does not intercept touches (clickable/scrollable are both cleared), so the
+ * swipe-up gesture is still handled by the global launcher_gesture. Created as
+ * FLOATING so it escapes the parent's flex layout and always aligns to the
+ * bottom center of the parent object (usually page.screen).
  *
- * @param parent 父对象 (通常为 page.screen)
- * @return 横条对象
+ * @param parent Parent object (usually page.screen)
+ * @return The bar object
  */
 lv_obj_t *lv_home_indicator_create(lv_obj_t *parent);
 

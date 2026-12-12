@@ -6,7 +6,7 @@
 #include "view.h"
 #include "app.h"
 
-// 子页面头文件
+// Subpage header files
 #include "subpages/view_network.h"
 #include "subpages/view_local.h"
 #include "subpages/view_channel.h"
@@ -19,7 +19,7 @@
 #include "subpages/view_login.h"
 #include "subpages/view_recently_played.h"
 
-// 全局应用实例
+// Global app instance
 extern PodcastApp g_podcast_app;
 
 void podcast_view_init(struct PodcastApp* app) {
@@ -34,7 +34,7 @@ void podcast_view_init(struct PodcastApp* app) {
     memset(page_builders, 0, sizeof(page_navigator_page_t) * PODCAST_PAGE_ID_MAX);
     page_navigator_init(&app->view->page_nav, page_builders, PODCAST_PAGE_ID_MAX, app);
 
-    // 注册子页面
+    // Register subpages
     podcast_view_network_init_registry(app);
     podcast_view_local_init_registry(app);
     podcast_view_album_init_registry(app);

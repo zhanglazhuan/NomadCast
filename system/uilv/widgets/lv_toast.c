@@ -1,6 +1,6 @@
 /**
  * @file lv_toast.c
- * @brief Toast 提示 — 黑色半透明底 + 白色文字，自动消失
+ * @brief Toast notification — black semi-transparent background + white text, auto-dismisses
  */
 #include "lv_toast.h"
 #include "esp_log.h"
@@ -11,7 +11,7 @@ static const char *TAG = "toast";
  * which the ASCII-only montserrat font can't render — fall back only if unset. */
 extern const struct _lv_font_t *g_cjk_font;
 
-/* ── 定时器回调：自动删除 toast ─────────────────────────────────────────── */
+/* ── Timer callback: auto-delete toast ──────────────────────────────────── */
 
 static void toast_delete_cb(lv_timer_t *timer)
 {
@@ -22,16 +22,16 @@ static void toast_delete_cb(lv_timer_t *timer)
     lv_timer_del(timer);
 }
 
-/* ── 公共接口 ───────────────────────────────────────────────────────────── */
+/* ── Public interface ───────────────────────────────────────────────────── */
 
 void lv_toast_show(const char *message, int duration_ms)
 {
     if (!message) return;
 
-    /* 放在顶层，浮在所有内容之上 */
+    /* Place on the top layer, floating above all content */
     lv_obj_t *toast = lv_label_create(lv_layer_top());
 
-    /* 外观: 黑色 75% 不透明底 + 白色文字 + 圆角 */
+    /* Appearance: black 75% opaque background + white text + rounded corners */
     lv_obj_set_style_bg_color(toast, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(toast, 191 /* 75% */, 0);
     lv_obj_set_style_text_color(toast, lv_color_white(), 0);
@@ -40,17 +40,17 @@ void lv_toast_show(const char *message, int duration_ms)
     lv_obj_set_style_pad_hor(toast, 20, 0);
     lv_obj_set_style_pad_ver(toast, 10, 0);
 
-    /* 阴影增强层次感 */
+    /* Shadow adds depth */
     lv_obj_set_style_shadow_width(toast, 10, 0);
     lv_obj_set_style_shadow_color(toast, lv_color_black(), 0);
     lv_obj_set_style_shadow_opa(toast, LV_OPA_30, 0);
 
     lv_label_set_text(toast, message);
 
-    /* 底部居中 */
+    /* Centered at the bottom */
     lv_obj_align(toast, LV_ALIGN_BOTTOM_MID, 0, -40);
 
-    /* 自动消失定时器 (回调中自删, 单次触发) */
+    /* Auto-dismiss timer (self-deletes in the callback, one-shot) */
     lv_timer_create(toast_delete_cb, (uint32_t)duration_ms, toast);
 
     ESP_LOGI(TAG, "\"%s\" (%d ms)", message, duration_ms);

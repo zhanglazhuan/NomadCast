@@ -1,6 +1,6 @@
 /**
  * @file view_wifi.c
- * @brief WIFI 设置页 — 开关 / 已连接 / 扫描列表
+ * @brief WIFI settings page — toggle / connected / scan list
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,17 +18,17 @@
 extern SettingsApp g_settings_app;
 extern const lv_font_t *g_cjk_font;
 
-/* ── WiFi 开关 ─────────────────────────────────────────────────────────────── */
+/* ── WiFi toggle ─────────────────────────────────────────────────────────────── */
 
 static void on_wifi_switch(lv_event_t* e) {
     lv_obj_t* sw = lv_event_get_target(e);
     bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
     settings_model_set_wifi_enabled(&g_settings_app, on);
-    // 刷新本页 (不推栈, 直接替换)
+    // Refresh this page (replace in place, no push)
     page_navigator_navigate_to(&g_settings_app.view->page_nav, &g_settings_app, SETTINGS_PAGE_WIFI, NULL);
 }
 
-/* ── 扫描按钮 ──────────────────────────────────────────────────────────────── */
+/* ── Scan button ──────────────────────────────────────────────────────────────── */
 
 static void on_scan_clicked(lv_event_t* e) {
     (void)e;
@@ -48,7 +48,7 @@ void settings_view_wifi_refresh(void) {
         page_navigator_navigate_to(&g_settings_app.view->page_nav, &g_settings_app, SETTINGS_PAGE_WIFI, NULL);
 }
 
-/* ── 网络点击 ──────────────────────────────────────────────────────────────── */
+/* ── Network click ──────────────────────────────────────────────────────────────── */
 
 static void on_network_clicked(lv_event_t* e) {
     if (g_settings_app.model->wifi_connecting || g_settings_app.model->wifi_scanning) return;
@@ -68,7 +68,7 @@ static void on_network_clicked(lv_event_t* e) {
     PAGE_NAVIGATE_TO((&g_settings_app), SETTINGS_PAGE_WIFI, SETTINGS_PAGE_WIFI_CONNECT, (void*)net);
 }
 
-/* ── 构建 WIFI 页面 ────────────────────────────────────────────────────────── */
+/* ── Build the WIFI page ────────────────────────────────────────────────────────── */
 
 static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
     (void)user_data;
@@ -85,7 +85,7 @@ static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
 
     bool wifi_on = settings_model_get_wifi_enabled(app);
 
-    /* ── 检查是否有待处理的连接结果 ── */
+    /* ── Check for a pending connection result ── */
     char pending_ssid[32];
     if (settings_model_get_and_clear_pending_connect(app, pending_ssid, sizeof(pending_ssid))) {
         bool ok = false;
@@ -103,7 +103,7 @@ static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
         }
     }
 
-    /* ── WiFi 开关行 (无边框平铺) ── */
+    /* ── WiFi toggle row (borderless tile) ── */
     lv_obj_t* row_sw = lv_obj_create(cont);
     lv_obj_set_size(row_sw, LV_PCT(100), LV_SIZE_CONTENT);
     lv_obj_set_style_bg_color(row_sw, lv_color_hex(0xFFFFFF), 0);
@@ -124,7 +124,7 @@ static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
 
     if (!wifi_on) return page.screen;
 
-    /* ── 已连接 ── */
+    /* ── Connected ── */
     const char* ssid = settings_model_get_connected_ssid(app);
     if (ssid) {
         lv_obj_t* row_conn = lv_obj_create(cont);
@@ -144,10 +144,10 @@ static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
 
         lv_obj_t* lb_conn = lv_label_create(row_conn);
         lv_label_set_text(lb_conn, ssid);
-        lv_obj_set_style_text_font(lb_conn, g_cjk_font, 0);   /* SSID 可能含中文 */
+        lv_obj_set_style_text_font(lb_conn, g_cjk_font, 0);   /* SSID may contain Chinese */
     }
 
-    /* ── 扫描按钮 ── */
+    /* ── Scan button ── */
     lv_obj_t* btn_scan = lv_button_create(cont);
     lv_obj_set_size(btn_scan, LV_PCT(100), 36);
     lv_obj_set_style_bg_color(btn_scan, lv_color_hex(0x1976D2), 0);
@@ -157,9 +157,9 @@ static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
     lv_obj_set_style_text_color(lb_scan, lv_color_hex(0xFFFFFF), 0);
     lv_obj_add_event_cb(btn_scan, on_scan_clicked, LV_EVENT_CLICKED, NULL);
 
-    /* ── 扫描中: 清空列表, 显示 Scanning... 并启动实际扫描 ── */
+    /* ── Scanning: clear the list, show "Scanning..." and start the real scan ── */
     if (app->model->wifi_scanning || app->model->wifi_connecting) {
-        lv_obj_add_state(btn_scan, LV_STATE_DISABLED);   /* 防止扫描中重复点击 */
+        lv_obj_add_state(btn_scan, LV_STATE_DISABLED);   /* Prevent duplicate taps while scanning */
 
         lv_obj_t* lb_scanning = lv_label_create(cont);
         lv_label_set_text(lb_scanning, app->model->wifi_connecting ? "Connecting..." : tr(STR_SCANNING));
@@ -167,10 +167,10 @@ static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
         lv_obj_set_style_text_color(lb_scanning, lv_color_hex(0x666666), 0);
         lv_obj_set_style_pad_top(lb_scanning, 8, 0);
 
-        return page.screen;   /* 扫描中不渲染旧列表 */
+        return page.screen;   /* Don't render the stale list while scanning */
     }
 
-    /* ── 扫描结果 ── */
+    /* ── Scan results ── */
     int count = settings_model_get_scanned_count(app);
     const WifiNetwork* nets = settings_model_get_scanned_networks(app);
     if (count > 0) {
@@ -191,7 +191,7 @@ static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
             lv_obj_set_style_pad_column(row, 8, 0);
             lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
 
-            // 点击进入连接页，通过 user_data 传整个扫描项 (SSID + BSSID + channel)
+            // Tap to open the connect page, passing the whole scan entry (SSID + BSSID + channel) via user_data
             lv_obj_add_event_cb(row, on_network_clicked, LV_EVENT_CLICKED, (void*)&nets[i]);
 
             lv_obj_t* sig = lv_label_create(row);
@@ -205,7 +205,7 @@ static lv_obj_t* build_wifi_page(struct SettingsApp* app, void* user_data) {
 
             lv_obj_t* name = lv_label_create(row);
             lv_label_set_text(name, nets[i].ssid);
-            lv_obj_set_style_text_font(name, g_cjk_font, 0);   /* SSID 可能含中文 */
+            lv_obj_set_style_text_font(name, g_cjk_font, 0);   /* SSID may contain Chinese */
             lv_obj_set_flex_grow(name, 1);
 
             if (nets[i].secured) {

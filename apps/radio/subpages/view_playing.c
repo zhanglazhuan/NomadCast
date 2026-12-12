@@ -111,6 +111,9 @@ static lv_obj_t *build_playing_page(struct RadioApp *app, void *user_data) {
     lv_obj_set_flex_flow(main, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(main, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_all(main, 0, 0);
+    /* The theme's default pad_row≈13px adds extra spacing between flex column children, pushing the bottom play button out of the visible area;
+     * zeroing it lets each child's margin control the spacing, avoiding the center play button being clipped. */
+    lv_obj_set_style_pad_row(main, 0, 0);
     lv_obj_set_style_pad_top(main, 6, 0);
     lv_obj_set_style_pad_bottom(main, 58, 0);
     lv_obj_set_scrollbar_mode(main, LV_SCROLLBAR_MODE_OFF);

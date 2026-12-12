@@ -752,7 +752,7 @@ static bool dl_set_status(PodcastApp *app, int task_id, download_status_t status
 /* Transient "finalizing" flag (never persisted). The HTTP bytes are fully
  * received, so the worker flips this on while it remuxes MP4→ADTS to disk — a
  * full-file read+write that otherwise leaves the task frozen at "100%" with no
- * indication. The download page renders it as 处理中 instead of a dead 100%. */
+ * indication. The download page renders it as finalizing instead of a dead 100%. */
 static void dl_set_finalizing(PodcastApp *app, int task_id, bool on) {
     if (!app || !app->model) return;
     podcast_model_download_lock(app);
@@ -806,9 +806,12 @@ static bool dl_progress_cb(int bytes_done, int total_bytes, int speed_bps)
 
     if (!dl->running || dl->abort_current) return false;   /* stop/cancel */
     if (s_storage_suspended || dl->user_paused) return false;   /* user pause — abort the in-flight transfer */
-    /* Playback no longer interrupts a download: the transfer's 8 KB buffer and
-     * the esp_http_client buffer both live in PSRAM, so a playing track can keep
-     * running concurrently without stealing the download's DRAM. */
+    /* Yield to playback: a playing track holds WiFi + CPU. Abort the transfer
+     * (the partial file is kept, so it resumes via Range once playback ends). */
+    if (audio_player_is_playing()) {
+        dl->yield_to_audio = true;
+        return false;
+    }
     return true;
 }
 
@@ -851,8 +854,12 @@ static int dl_take_next_pending(PodcastApp *app, char *url, int url_sz,
 static bool dl_keep_running(void *arg)
 {
     PodcastCtrlCtx *ctx = arg;
+    /* Remux/copy is CPU + SD heavy; yield to playback just like the transfer. */
+    if (audio_player_is_playing())
+        ctx->dl.yield_to_audio = true;
     return ctx->dl.running && !ctx->dl.abort_current &&
-           !ctx->dl.user_paused && !s_storage_suspended;
+           !ctx->dl.user_paused && !s_storage_suspended &&
+           !ctx->dl.yield_to_audio;
 }
 
 static void dl_worker_task(void *arg)
@@ -886,6 +893,16 @@ static void dl_worker_task(void *arg)
             }
             ctx->dl.parked = false;
 
+            /* Yield to playback: park the worker (start no new transfer) while a
+             * track is playing, then resume once it stops. The transfer/remux
+             * callbacks above also abort mid-flight if playback starts while a
+             * task is already running. */
+            if (audio_player_is_playing()) {
+                ctx->dl.yield_to_audio = true;
+                xSemaphoreTake(ctx->dl.sem, pdMS_TO_TICKS(2000));
+                continue;
+            }
+
             int task_id = dl_take_next_pending(app, s_url, sizeof(s_url),
                                                      s_path, sizeof(s_path));
             if (task_id < 0) break;   /* nothing pending */
@@ -898,8 +915,9 @@ static void dl_worker_task(void *arg)
             audio_player_log_memory("before-download");
             ESP_LOGI(TAG, "dl: downloading task %d → %s", task_id, s_path);
 
-            /* WiFi 诊断：确认 PS 模式未被复位为 MIN_MODEM（会把 TCP 下载吞吐塌到
-             * ~16 KB/s），并记录 RSSI 供速率关联。 */
+            /* WiFi diagnostics: confirm the PS mode hasn't been reset to
+             * MIN_MODEM (which collapses TCP download throughput to ~16 KB/s),
+             * and record RSSI for throughput correlation. */
             {
                 wifi_ps_type_t ps = WIFI_PS_NONE;
                 wifi_ap_record_t ap;
@@ -974,7 +992,7 @@ static void dl_worker_task(void *arg)
             /* Turn a complete scratch .m4a into the final seekable .aac: remux
              * MP4→ADTS, falling back to a raw copy when it isn't MP4 (e.g. an
              * MP3, already seekable and sniffed by the decoder). Flip the task
-             * "finalizing" for the duration so the UI shows 处理中, not a dead
+             * "finalizing" for the duration so the UI shows finalizing, not a dead
              * 100%, while the full-file remux streams out. */
             int remux_dur = 0;
             if (ok && finalize) {
@@ -1457,14 +1475,14 @@ void podcast_controller_play_channel(struct PodcastApp *app, podcast_key_t cid) 
 void podcast_controller_play_next(struct PodcastApp *app) {
     if (!app) return;
     podcast_key_t eid = podcast_model_queue_next(app);
-    if (!podcast_key_valid(eid)) return;   /* 已在队列尾 */
+    if (!podcast_key_valid(eid)) return;   /* already at queue tail */
     podcast_controller_play_episode(app, eid);
 }
 
 void podcast_controller_play_prev(struct PodcastApp *app) {
     if (!app) return;
     podcast_key_t eid = podcast_model_queue_prev(app);
-    if (!podcast_key_valid(eid)) return;   /* 已在队列头 */
+    if (!podcast_key_valid(eid)) return;   /* already at queue head */
     podcast_controller_play_episode(app, eid);
 }
 

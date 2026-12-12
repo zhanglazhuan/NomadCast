@@ -1,6 +1,6 @@
 /**
  * @file view_main.c
- * @brief 设置主页 — 4 个入口项: General / WIFI / Storage / Update
+ * @brief Settings home — 4 entry items: General / WIFI / Storage / Update
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +16,7 @@ extern SettingsApp g_settings_app;
 extern const lv_image_dsc_t ic_info;
 extern const lv_font_t *g_cjk_font;
 
-/* ── 设置项数据 ────────────────────────────────────────────────────────────── */
+/* ── Setting item data ────────────────────────────────────────────────────────────── */
 
 static const struct {
     int         str_key;
@@ -36,7 +36,7 @@ static void on_item_clicked(lv_event_t* e) {
     PAGE_NAVIGATE_TO((&g_settings_app), SETTINGS_PAGE_MAIN, page_id, NULL);
 }
 
-/* ── 构建主页 (无标题栏/无返回按钮, 含 status bar) ──────────────────────── */
+/* ── Build home page (no title bar / no back button, includes status bar) ──────────────────────── */
 
 static lv_obj_t* build_main_page(struct SettingsApp* app, void* user_data) {
     (void)user_data;

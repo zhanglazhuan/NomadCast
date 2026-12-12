@@ -157,7 +157,7 @@ void radio_model_init(struct RadioApp* app) {
     cJSON_Hooks hooks = { .malloc_fn = radio_psram_malloc, .free_fn = free };
     cJSON_InitHooks(&hooks);
 
-    /* Radio country follows the device's 所在国家/地区 (system region), stored by
+    /* Radio country follows the device's country/region (system region), stored by
      * Settings under the "podcast" NVS namespace as a lowercase code ("cn"/"us"/…):
      * mainland China → CN, every other region → US. Not user-switchable in radio. */
     char cc[8] = {0};

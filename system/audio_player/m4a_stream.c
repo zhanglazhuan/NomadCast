@@ -12,13 +12,78 @@
 #include "http_source.h"
 #include <limits.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 static const char *TAG = "m4a_stream";
+
+/* ── Local file source ────────────────────────────────────────────────────
+ * Mirrors http_source's callback signatures (see http_source.h) so the same
+ * esp_extractor demux path can feed off an SD file instead of a socket.  This
+ * is how local .m4a/.mp4/.m4b reach esp_aac_dec (aac_plus_enable) rather than
+ * ADF's precompiled PVMP4 aac_decoder, which crashes on HE-AAC/SBR. */
+typedef struct {
+    FILE *fp;
+    uint32_t position;
+    uint32_t total_size;
+    bool size_known;
+} file_source_ctx_t;
+
+static esp_err_t file_source_open(file_source_ctx_t *ctx, const char *path) {
+    ctx->fp = fopen(path, "rb");
+    if (!ctx->fp)
+        return ESP_FAIL;
+    if (fseek(ctx->fp, 0, SEEK_END) == 0) {
+        long sz = ftell(ctx->fp);
+        if (sz >= 0) {
+            ctx->total_size = (uint32_t)sz;
+            ctx->size_known = true;
+        }
+        fseek(ctx->fp, 0, SEEK_SET);
+    }
+    ctx->position = 0;
+    return ESP_OK;
+}
+
+static void file_source_close(file_source_ctx_t *ctx) {
+    if (ctx->fp) {
+        fclose(ctx->fp);
+        ctx->fp = NULL;
+    }
+}
+
+static int file_source_read(void *buffer, uint32_t size, void *opaque) {
+    file_source_ctx_t *ctx = (file_source_ctx_t *)opaque;
+    if (!ctx || !ctx->fp)
+        return -1;
+    size_t n = fread(buffer, 1, size, ctx->fp);
+    if (n == 0 && ferror(ctx->fp))
+        return -1;
+    ctx->position += (uint32_t)n;
+    return (int)n;
+}
+
+static int file_source_seek(uint32_t position, void *opaque) {
+    file_source_ctx_t *ctx = (file_source_ctx_t *)opaque;
+    if (!ctx || !ctx->fp)
+        return -1;
+    if (fseek(ctx->fp, (long)position, SEEK_SET) != 0)
+        return -1;
+    ctx->position = position;
+    return 0;
+}
+
+static uint32_t file_source_size(void *opaque) {
+    file_source_ctx_t *ctx = (file_source_ctx_t *)opaque;
+    return ctx->size_known ? ctx->total_size : 0;
+}
+
 typedef struct {
     http_source_ctx_t http;
+    file_source_ctx_t file;
+    bool is_file;
     esp_extractor_handle_t extractor;
     esp_extractor_stream_info_t track;
     void *decoder;
@@ -64,8 +129,14 @@ static int prepare(audio_element_handle_t element, m4a_stream_ctx_t *ctx) {
     ctx->started_us = esp_timer_get_time();
     if (cancelled(ctx))
         return AEL_IO_ABORT;
-    if (http_source_open_ex(&ctx->http, audio_element_get_uri(element), cancelled, ctx) != ESP_OK)
+    const char *uri = audio_element_get_uri(element);
+    ctx->is_file = strncmp(uri, "http", 4) != 0;
+    if (ctx->is_file) {
+        if (file_source_open(&ctx->file, uri) != ESP_OK)
+            return AEL_IO_FAIL;
+    } else if (http_source_open_ex(&ctx->http, uri, cancelled, ctx) != ESP_OK) {
         return cancelled(ctx) ? AEL_IO_ABORT : AEL_IO_FAIL;
+    }
     if (esp_mp4_extractor_register() != ESP_EXTRACTOR_ERR_OK) {
         ESP_LOGE(TAG, "extractor register failed");
         return AEL_IO_FAIL;
@@ -74,10 +145,10 @@ static int prepare(audio_element_handle_t element, m4a_stream_ctx_t *ctx) {
     esp_extractor_config_t config = {
         .type = ESP_EXTRACTOR_TYPE_MP4,
         .extract_mask = ESP_EXTRACT_MASK_AUDIO,
-        .in_read_cb = http_source_read,
-        .in_seek_cb = http_source_seek,
-        .in_size_cb = ctx->http.size_known ? http_source_size : NULL,
-        .in_ctx = &ctx->http,
+        .in_read_cb = ctx->is_file ? file_source_read : http_source_read,
+        .in_seek_cb = ctx->is_file ? file_source_seek : http_source_seek,
+        .in_size_cb = ctx->is_file ? file_source_size : (ctx->http.size_known ? http_source_size : NULL),
+        .in_ctx = ctx->is_file ? (void *)&ctx->file : (void *)&ctx->http,
         .out_pool_size = 64 * 1024,
     };
     esp_extractor_err_t xret = esp_extractor_open(&config, &ctx->extractor);
@@ -111,8 +182,12 @@ static int prepare(audio_element_handle_t element, m4a_stream_ctx_t *ctx) {
     if (!ctx->pcm)
         return AEL_IO_FAIL;
     ctx->prepared = true;
-    ESP_LOGI(TAG, "Parsed duration=%u ms; received=%llu/%u bytes; resume=%ds", (unsigned)ctx->track.duration,
-             (unsigned long long)ctx->http.bytes_read, (unsigned)ctx->http.total_size, ctx->start_sec);
+    if (ctx->is_file)
+        ESP_LOGI(TAG, "Parsed duration=%u ms; file_size=%u bytes; resume=%ds", (unsigned)ctx->track.duration,
+                 (unsigned)ctx->file.total_size, ctx->start_sec);
+    else
+        ESP_LOGI(TAG, "Parsed duration=%u ms; received=%llu/%u bytes; resume=%ds", (unsigned)ctx->track.duration,
+                 (unsigned long long)ctx->http.bytes_read, (unsigned)ctx->http.total_size, ctx->start_sec);
     return 1;
 }
 static int output_pcm(audio_element_handle_t element, m4a_stream_ctx_t *ctx, esp_audio_dec_info_t *info,
@@ -154,10 +229,15 @@ static int output_pcm(audio_element_handle_t element, m4a_stream_ctx_t *ctx, esp
     }
     if (!ctx->first_pcm) {
         ctx->first_pcm = true;
-        ESP_LOGI(TAG, "FIRST_PCM %lld ms; HTTP bytes=%llu/%u requests=%u",
-                 (long long)((esp_timer_get_time() - ctx->started_us) / 1000),
-                 (unsigned long long)ctx->http.bytes_read, (unsigned)ctx->http.total_size,
-                 (unsigned)ctx->http.requests);
+        if (ctx->is_file)
+            ESP_LOGI(TAG, "FIRST_PCM %lld ms; file pos=%u/%u",
+                     (long long)((esp_timer_get_time() - ctx->started_us) / 1000),
+                     (unsigned)ctx->file.position, (unsigned)ctx->file.total_size);
+        else
+            ESP_LOGI(TAG, "FIRST_PCM %lld ms; HTTP bytes=%llu/%u requests=%u",
+                     (long long)((esp_timer_get_time() - ctx->started_us) / 1000),
+                     (unsigned long long)ctx->http.bytes_read, (unsigned)ctx->http.total_size,
+                     (unsigned)ctx->http.requests);
     }
     return (int)size;
 }
@@ -253,7 +333,7 @@ static int stream_process(audio_element_handle_t element, char *buffer, int size
 release:
     ctx->eos = EXTRACTOR_IS_EOS(frame.frame_flag);
     esp_extractor_release_frame(ctx->extractor, &frame);
-    if (ctx->http.failed)
+    if (!ctx->is_file && ctx->http.failed)
         return AEL_IO_FAIL;
     return result;
 }
@@ -268,7 +348,10 @@ static esp_err_t stream_close(audio_element_handle_t element) {
     if (ctx->registered)
         esp_mp4_extractor_unregister();
     ctx->registered = false;
-    http_source_close(&ctx->http);
+    if (ctx->is_file)
+        file_source_close(&ctx->file);
+    else
+        http_source_close(&ctx->http);
     free(ctx->pcm);
     ctx->pcm = NULL;
     ctx->prepared = false;

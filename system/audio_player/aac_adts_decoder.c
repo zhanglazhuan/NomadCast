@@ -131,7 +131,7 @@ static esp_err_t aac_adts_open(audio_element_handle_t self) {
     aac_adts_ctx_t *ctx = audio_element_getdata(self);
     esp_aac_dec_cfg_t cfg = ESP_AAC_DEC_CONFIG_DEFAULT();
     cfg.no_adts_header = false;   /* the remuxed .aac carries 7-byte ADTS headers */
-    cfg.aac_plus_enable = true;   /* HE-AAC (SBR/PS) — 资讯早七点 etc. */
+    cfg.aac_plus_enable = true;   /* HE-AAC (SBR/PS) — e.g. Chinese-language podcasts */
     if (esp_aac_dec_open(&cfg, sizeof(cfg), &ctx->decoder) != ESP_AUDIO_ERR_OK) {
         ESP_LOGE(TAG, "esp_aac_dec_open failed");
         return ESP_FAIL;

@@ -2,10 +2,10 @@
 #include "../playback_store.h"
 /**
  * @file view_profile.c
- * @brief 我的页 — 用户信息 + 登录/登出 + 统计数据 + 菜单入口
+ * @brief Profile page — user info + login/logout + statistics + menu entries
  *
- * 登录状态枚举: LOGGED_OUT → 显示 login 图标, 点击弹出登录确认弹窗
- *              LOGGED_IN  → 显示 logout 图标, 点击弹出登出确认弹窗
+ * Login-state enum: LOGGED_OUT → show the login icon, tapping pops a login-confirmation popup
+ *                  LOGGED_IN  → show the logout icon, tapping pops a logout-confirmation popup
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,17 +23,17 @@
 
 extern PodcastApp g_podcast_app;
 
-/* 外部图标声明 */
+/* External icon declarations */
 extern const lv_image_dsc_t ic_logout;
 extern const lv_image_dsc_t ic_login;
 
-/* ── 功能开关:登录/登出图标按钮 ──
- * 0 = 隐藏按钮 (当前禁用登录), 1 = 显示 */
+/* ── Feature switch: login/logout icon buttons ──
+ * 0 = hide buttons (login currently disabled), 1 = show */
 #define PROFILE_LOGIN_BTN  0
 
-/* ---- 页面上下文 ---- */
+/* ---- Page context ---- */
 typedef struct {
-    lv_bottom_sheet_t* sheet;  // 当前弹窗, 同时只存在一个
+    lv_bottom_sheet_t* sheet;  // current popup, only one exists at a time
 } ProfilePageCtx;
 
 #if PROFILE_LOGIN_BTN
@@ -47,7 +47,7 @@ static void on_sheet_cancel(lv_event_t* e) {
     if (ctx && ctx->sheet) { lv_bottom_sheet_close(ctx->sheet); ctx->sheet = NULL; }
 }
 
-/* ---- 登录: 弹出底部弹窗选择 Login 或 Register ---- */
+/* ---- Login: pop a bottom sheet to choose Login or Register ---- */
 static void on_sheet_choice(lv_event_t* e) {
     ProfilePageCtx* ctx = lv_event_get_user_data(e);
     login_mode_t mode = (login_mode_t)(uintptr_t)lv_obj_get_user_data(
@@ -97,13 +97,13 @@ static void on_login_clicked(lv_event_t* e) {
     lv_obj_set_style_text_color(br, lv_color_hex(0xFFFFFF), 0);
 }
 
-/* ---- 登出确认 ---- */
+/* ---- Logout confirmation ---- */
 static void on_logout_confirm(lv_event_t* e) {
     ProfilePageCtx* ctx = lv_event_get_user_data(e);
     if (ctx && ctx->sheet) { lv_bottom_sheet_close(ctx->sheet); ctx->sheet = NULL; }
     podcast_model_logout(&g_podcast_app);
     printf("[INF] Logout confirmed\n"); fflush(stdout);
-    // 重建页面以刷新图标和状态
+    // rebuild the page to refresh icons and state
     page_navigator_navigate_to(&g_podcast_app.view->page_nav, &g_podcast_app, PAGE_PROFILE, NULL);
 }
 
@@ -142,7 +142,7 @@ static void on_logout_clicked(lv_event_t* e) {
 }
 #endif /* PROFILE_LOGIN_BTN */
 
-/* ---- 页面导航回调 ---- */
+/* ---- Page navigation callbacks ---- */
 static lv_timer_t *g_profile_dl_timer = NULL;
 
 static void dl_count_refresh_cb(lv_timer_t *t) {
@@ -182,19 +182,19 @@ static void on_recently_played_clicked(lv_event_t* e) {
     PAGE_NAVIGATE_TO((&g_podcast_app), PAGE_PROFILE, PAGE_RECENTLY_PLAYED, NULL);
 }
 
-/* ---- 页面构建 ---- */
+/* ---- Page build ---- */
 static lv_obj_t* build_profile_page(struct PodcastApp* app, void* user_data) {
     (void)user_data;
 
-    /* 页面上下文 (生命周期同页面) */
+    /* Page context (lifetime matches the page) */
     ProfilePageCtx* ctx = malloc(sizeof(ProfilePageCtx));
     memset(ctx, 0, sizeof(ProfilePageCtx));
 
     Page page = lv_page_create(NULL, false, NULL, NULL);
-    lv_obj_set_flex_grow(page.container, 1);  /* 填满剩余高度 */
+    lv_obj_set_flex_grow(page.container, 1);  /* fill the remaining height */
     lv_obj_set_style_bg_color(page.screen, lv_color_hex(0xF5F5F5), 0);
 
-    /* 内容区 — 垂直可滚动 */
+    /* Content area — vertically scrollable */
     lv_obj_t* main = page.container;
     lv_obj_set_scrollbar_mode(main, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_scroll_dir(main, LV_DIR_VER);
@@ -203,7 +203,7 @@ static lv_obj_t* build_profile_page(struct PodcastApp* app, void* user_data) {
     lv_obj_set_style_pad_top(main, 0, 0);
     lv_obj_set_style_pad_row(main, 6, 0);
 
-    /* ---- 统计数据 ---- */
+    /* ---- Statistics ---- */
     lv_obj_t* stats = lv_obj_create(main);
     lv_obj_set_size(stats, LV_PCT(100), 44);
     lv_obj_set_style_bg_color(stats, lv_color_hex(0xFFFFFF), 0);
@@ -214,7 +214,7 @@ static lv_obj_t* build_profile_page(struct PodcastApp* app, void* user_data) {
     lv_obj_set_flex_align(stats, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_clear_flag(stats, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 真实统计数据: 播放时长(累加各集播放位置) + 已下载集数 */
+    /* Real statistics: playback hours (summed episode playback positions) + downloaded episode count */
     int play_hours = playback_total_sec() / 3600;
     int downloads  = podcast_store_library_count();
     char play_val[16], dl_val[16];
@@ -242,7 +242,7 @@ static lv_obj_t* build_profile_page(struct PodcastApp* app, void* user_data) {
         lv_obj_set_style_text_color(l, lv_color_hex(0x888888), 0);
     }
 
-    /* ---- 菜单项 ---- */
+    /* ---- Menu items ---- */
 
     int pend_count = podcast_model_get_pending_download_count(&g_podcast_app);
     char dt_label[64];

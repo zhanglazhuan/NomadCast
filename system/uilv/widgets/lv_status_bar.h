@@ -4,58 +4,58 @@
 #include <lvgl.h>
 #include <stdbool.h>
 
-/** 状态栏高度 */
+/** Status bar height */
 #define LV_STATUS_BAR_HEIGHT 24
 
 /**
- * @brief 全局状态栏 — 单例，位于 lv_layer_top()，所有页面共享。
+ * @brief Global status bar — singleton on lv_layer_top(), shared by all pages.
  *
- * 布局: [时间 HH:MM] ...弹性空间... [定时] [下载] [WiFi] [电池]
+ * Layout: [time HH:MM] ...flex space... [timer] [download] [WiFi] [battery]
  *
- * 在 app_main 中调用 lv_status_bar_init() 一次即可。
- * 后续所有页面通过 lv_status_bar_get() 获取同一实例，
- * WiFi/电池/时间 状态在页面切换时自动保留。
+ * Call lv_status_bar_init() once in app_main.
+ * Subsequent pages obtain the same instance via lv_status_bar_get();
+ * WiFi/battery/time state is automatically preserved across page switches.
  */
 typedef struct {
-    lv_obj_t *bar;              // 根容器 (LV_PCT(100) x 24)
-    lv_obj_t *time_label;       // 时间文本 "HH:MM"
-    lv_obj_t *timer_icon;       // 定时关机 (ic_timer)
-    lv_obj_t *download_icon;    // 下载中  (ic_downloading)
-    lv_obj_t *speed_label;      // 下载速度文本 (WiFi 左侧, 仅下载时显示)
+    lv_obj_t *bar;              // Root container (LV_PCT(100) x 24)
+    lv_obj_t *time_label;       // Time text "HH:MM"
+    lv_obj_t *timer_icon;       // Scheduled shutdown (ic_timer)
+    lv_obj_t *download_icon;    // Downloading (ic_downloading)
+    lv_obj_t *speed_label;      // Download speed text (left of WiFi, shown only while downloading)
     lv_obj_t *wifi_icon;        // WiFi     (ic_wifi)
-    lv_obj_t *battery_icon;     // 电池     (动态: 0-6 bars / full / charging)
+    lv_obj_t *battery_icon;     // Battery  (dynamic: 0-6 bars / full / charging)
 } lv_status_bar_t;
 
 /**
- * @brief 初始化全局状态栏（仅需调用一次，例如在 app_main）。
- *        创建在 lv_layer_top() 上，所有页面自动可见。
+ * @brief Initialize the global status bar (call once, e.g. in app_main).
+ *        Created on lv_layer_top(), so it is automatically visible on all pages.
  */
 lv_status_bar_t *lv_status_bar_init(void);
 
 /**
- * @brief 获取全局状态栏实例（如果没有初始化则自动创建）。
+ * @brief Get the global status bar instance (auto-created if not yet initialized).
  */
 lv_status_bar_t *lv_status_bar_get(void);
 
-/** 已废弃 — 等效于 lv_status_bar_get()，忽略 parent 参数。 */
+/** Deprecated — equivalent to lv_status_bar_get(); ignores the parent argument. */
 lv_status_bar_t *lv_status_bar_create(lv_obj_t *parent);
 
-/** 更新时间 */
+/** Update time */
 void lv_status_bar_update_time(lv_status_bar_t *sb, int hour, int minute);
 
-/** 设置定时关机图标可见性 */
+/** Set scheduled-shutdown icon visibility */
 void lv_status_bar_set_timer_active(lv_status_bar_t *sb, bool active);
 
-/** 设置下载图标可见性 */
+/** Set download icon visibility */
 void lv_status_bar_set_download_active(lv_status_bar_t *sb, bool active);
 
-/** 设置下载速度文本 (bytes/sec)。传入 <0 隐藏标签；自动单位 KB/s / MB/s。 */
+/** Set download speed text (bytes/sec). Pass <0 to hide the label; unit auto KB/s / MB/s. */
 void lv_status_bar_set_download_speed(lv_status_bar_t *sb, int speed_bps);
 
-/** 设置 WiFi 图标可见性 */
+/** Set WiFi icon visibility */
 void lv_status_bar_set_wifi_connected(lv_status_bar_t *sb, bool connected);
 
-/** 更新电池图标 */
+/** Update battery icon */
 void lv_status_bar_update_battery(lv_status_bar_t *sb, int percentage, bool is_charging);
 
 #endif

@@ -57,12 +57,12 @@ typedef struct {
 /* ── Channel categories ──────────────────────────────────────────────────── */
 
 typedef enum {
-    CHANNEL_CATEGORY_NEWS_SOCIETY = 0,   /* 新闻, 社会与文化 */
-    CHANNEL_CATEGORY_BUSINESS_TECH,      /* 商务, 科技 */
-    CHANNEL_CATEGORY_ARTS_HISTORY,       /* 艺术, 历史 */
-    CHANNEL_CATEGORY_COMEDY_LIFE,        /* 喜剧, 休闲, 健康与健身 */
-    CHANNEL_CATEGORY_CRIME_EDU,          /* 犯罪纪实, 教育 */
-    CHANNEL_CATEGORY_OTHERS,             /* 其他未分类 */
+    CHANNEL_CATEGORY_NEWS_SOCIETY = 0,   /* News, society & culture */
+    CHANNEL_CATEGORY_BUSINESS_TECH,      /* Business, tech */
+    CHANNEL_CATEGORY_ARTS_HISTORY,       /* Arts, history */
+    CHANNEL_CATEGORY_COMEDY_LIFE,        /* Comedy, leisure, health & fitness */
+    CHANNEL_CATEGORY_CRIME_EDU,          /* True crime, education */
+    CHANNEL_CATEGORY_OTHERS,             /* Other uncategorized */
     CHANNEL_CATEGORY_COUNT
 } channel_category_t;
 
@@ -134,8 +134,9 @@ typedef struct PodcastModel {
     int       network_channels_shown[CHANNEL_CATEGORY_COUNT];
     int       network_active_category;  /* last selected category tab */
 
-    /* 会话内列表状态:滚动位置 + 上次下拉选中项(0=全部,1..N=分类+1)。
-     * 退出播客 app 后随 model 一并释放,不做持久化。 */
+    /* In-session list state: scroll position + last dropdown selection
+     * (0=all, 1..N=category+1). Freed with the model when the podcast app
+     * exits; not persisted. */
     int       network_scroll_y;
     int       network_tab_index;
     int       local_scroll_y;

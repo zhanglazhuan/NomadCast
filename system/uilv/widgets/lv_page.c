@@ -1,9 +1,9 @@
 /**
  * @file lv_page.c
- * @brief 标准页面骨架 — 状态栏占位 + 可选 Header + 内容区
+ * @brief Standard page skeleton — status bar spacer + optional header + content area
  *
- * 状态栏是全局单例(位于 lv_layer_top)，页面内只保留一个透明占位
- * spacer 确保内容区不会被状态栏遮挡。
+ * The status bar is a global singleton (on lv_layer_top); the page keeps only a
+ * transparent spacer so the content area is never hidden behind the status bar.
  */
 #include <stdio.h>
 #include <string.h>
@@ -20,7 +20,7 @@ Page lv_page_create(const char *title, bool allow_back, lv_event_cb_t back_cb, v
     Page page;
     memset(&page, 0, sizeof(page));
 
-    /* 1. 创建 screen */
+    /* 1. Create the screen */
     page.screen = lv_obj_create(NULL);
     lv_obj_set_size(page.screen, LV_PCT(100), LV_PCT(100));
     lv_obj_set_style_bg_color(page.screen, lv_color_hex(0xFFFFFF), 0);
@@ -30,13 +30,13 @@ Page lv_page_create(const char *title, bool allow_back, lv_event_cb_t back_cb, v
     /* Inherit CJK font on this screen — fallback chain handles LV_SYMBOL_* glyphs */
     if (g_cjk_font) lv_obj_set_style_text_font(page.screen, g_cjk_font, 0);
 
-    /* 2. 状态栏占位 — 全局状态栏在 lv_layer_top，这里用透明 spacer 占 24px */
+    /* 2. Status bar spacer — the global status bar lives on lv_layer_top, so a transparent spacer reserves 24px here */
     {
         lv_obj_t *spacer = lv_obj_create(page.screen);
         lv_obj_remove_style_all(spacer);
         lv_obj_set_size(spacer, LV_PCT(100), LV_STATUS_BAR_HEIGHT);
     }
-    /* 获取全局状态栏引用（单例，所有页面共享） */
+    /* Get the global status bar reference (singleton, shared by all pages) */
     page.status_bar = lv_status_bar_get();
 
     /* 3. Header (flex row: back | mid | right) */
@@ -61,7 +61,7 @@ Page lv_page_create(const char *title, bool allow_back, lv_event_cb_t back_cb, v
         lv_obj_set_flex_align(page.header, LV_FLEX_ALIGN_SPACE_BETWEEN,
                               LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-        /* 返回按钮 (或占位) */
+        /* Back button (or placeholder) */
         lv_obj_t *btn_back;
         if (allow_back) {
             btn_back = lv_button_create(page.header);
@@ -79,8 +79,8 @@ Page lv_page_create(const char *title, bool allow_back, lv_event_cb_t back_cb, v
                 lv_obj_add_event_cb(btn_back, back_cb, LV_EVENT_CLICKED, user_data);
             }
 
-            /* 扩大返回按钮的点击热区（视觉不变）——箭头本体只有 24×24，太小不好点。
-             * ext_click_area 只扩大命中范围，不改尺寸/布局/外观。 */
+            /* Enlarge the back button's click target (visually unchanged) — the arrow body is only 24×24, too small to tap.
+             * ext_click_area expands only the hit area, not the size/layout/appearance. */
             lv_obj_set_ext_click_area(btn_back, 12);
         } else {
             btn_back = lv_obj_create(page.header);
@@ -89,7 +89,7 @@ Page lv_page_create(const char *title, bool allow_back, lv_event_cb_t back_cb, v
         lv_obj_set_width(btn_back, 24);
         lv_obj_set_height(btn_back, LV_PCT(100));
 
-        /* 标题 > 弹性占位 */
+        /* Title > flex filler */
         lv_obj_t *mid;
         if (title) {
             mid = lv_label_create(page.header);
@@ -105,7 +105,7 @@ Page lv_page_create(const char *title, bool allow_back, lv_event_cb_t back_cb, v
         lv_obj_set_height(mid, LV_SIZE_CONTENT);
         lv_obj_set_flex_grow(mid, 1);
 
-        /* 右槽位 */
+        /* Right slot */
         lv_obj_t *right_slot = lv_obj_create(page.header);
         lv_obj_remove_style_all(right_slot);
         lv_obj_set_width(right_slot, 24);
@@ -113,7 +113,7 @@ Page lv_page_create(const char *title, bool allow_back, lv_event_cb_t back_cb, v
         page.header_right = right_slot;
     }
 
-    /* 4. Container (内容区, 显式高度避免 flex-grow 循环依赖) */
+    /* 4. Container (content area, explicit height to avoid a flex-grow circular dependency) */
     page.container = lv_obj_create(page.screen);
     lv_obj_set_width(page.container, LV_PCT(100));
     lv_obj_set_style_border_width(page.container, 0, 0);

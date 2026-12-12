@@ -15,7 +15,7 @@ typedef struct {
     int min;
     int current_val;
     lv_coord_t item_h;
-    bool updating;  /* 防重入标志 */
+    bool updating;  /* Re-entrancy guard flag */
 } lv_num_input_ctx_t;
 
 static void ctx_store_cb(lv_event_t * e) { (void)e; }
@@ -44,7 +44,7 @@ static void step_btn_event_cb(lv_event_t * e) {
 static void ta_event_cb(lv_event_t * e) {
     lv_num_input_ctx_t * ctx = lv_event_get_user_data(e);
     if (!ctx || !ctx->ta) return;
-    if (ctx->updating) return;  /* 程序触发的 set_text，跳过 */
+    if (ctx->updating) return;  /* programmatic set_text, skip */
     const char * txt = lv_textarea_get_text(ctx->ta);
     if (!txt || !txt[0]) return;
     int val = atoi(txt);
@@ -68,7 +68,7 @@ lv_obj_t * lv_number_input_create(lv_obj_t * parent, const char * title, int ini
     ctx->step = step;
     ctx->min = min;
     ctx->current_val = initial_val < min ? min : initial_val;
-    ctx->item_h = 40; // 默认高度
+    ctx->item_h = 40; // default height
     ctx->updating = false;
 
     ctx->main_cont = lv_obj_create(parent);
@@ -91,7 +91,7 @@ lv_obj_t * lv_number_input_create(lv_obj_t * parent, const char * title, int ini
     lv_obj_set_flex_align(input_cont, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     ctx->btn_minus = lv_button_create(input_cont);
-    lv_obj_set_width(ctx->btn_minus, 40); // 高度由后面统一管理
+    lv_obj_set_width(ctx->btn_minus, 40); // height managed centrally below
     lv_obj_t * lm = lv_label_create(ctx->btn_minus);
     lv_label_set_text_fmt(lm, "-%d", step);
     lv_obj_center(lm);
@@ -99,13 +99,13 @@ lv_obj_t * lv_number_input_create(lv_obj_t * parent, const char * title, int ini
 
     ctx->ta = lv_textarea_create(input_cont);
     lv_textarea_set_one_line(ctx->ta, true);
-    lv_obj_set_width(ctx->ta, 60); // 高度由后面统一管理
+    lv_obj_set_width(ctx->ta, 60); // height managed centrally below
     lv_obj_set_style_text_align(ctx->ta, LV_TEXT_ALIGN_CENTER, 0);
     lv_textarea_set_accepted_chars(ctx->ta, "0123456789");
     lv_textarea_set_cursor_click_pos(ctx->ta, true);
     lv_obj_clear_flag(ctx->ta, LV_OBJ_FLAG_SCROLLABLE);
     
-    // 【新增修复点】消除闪烁光标块本身的物理宽高对居中对齐带来的高频抖动干扰
+    // [Fix] remove the high-frequency jitter that the blinking cursor block's own size causes to centered alignment
     lv_obj_set_style_width(ctx->ta, 0, LV_PART_CURSOR);
     lv_obj_set_style_pad_all(ctx->ta, 0, LV_PART_CURSOR);
 
@@ -114,7 +114,7 @@ lv_obj_t * lv_number_input_create(lv_obj_t * parent, const char * title, int ini
     lv_obj_add_event_cb(ctx->ta, ta_event_cb, LV_EVENT_READY, ctx);
 
     ctx->btn_plus = lv_button_create(input_cont);
-    lv_obj_set_width(ctx->btn_plus, 40); // 高度由后面统一管理
+    lv_obj_set_width(ctx->btn_plus, 40); // height managed centrally below
     lv_obj_t * lp = lv_label_create(ctx->btn_plus);
     lv_label_set_text_fmt(lp, "+%d", step);
     lv_obj_center(lp);
@@ -125,7 +125,7 @@ lv_obj_t * lv_number_input_create(lv_obj_t * parent, const char * title, int ini
         lv_label_set_text(lu, unit);
     }
 
-    // 【新增修复点】初始化完成时，主动调用一次逻辑高度控制，确保默认 40 高度下也应用完美缩排
+    // [Fix] at init, run height control once so the default 40 height also gets perfect sizing
     lv_num_input_set_height(ctx->main_cont, ctx->item_h);
 
     return ctx->main_cont;
@@ -154,31 +154,32 @@ void lv_num_input_set_height(lv_obj_t * obj, lv_coord_t h) {
     if (!ctx) return;
     ctx->item_h = h;
 
-    // 1. 两侧加减按钮安全应用固定物理高度
+    // 1. Apply a fixed physical height to the +/- buttons on both sides
     lv_obj_set_height(ctx->btn_minus, h);
     lv_obj_set_height(ctx->btn_plus,  h);
 
-    // 2. 对中间文本框进行动态安全缩排（核心逻辑修复）
+    // 2. Dynamically shrink the middle text area (core logic fix)
     const lv_font_t * font = lv_obj_get_style_text_font(ctx->ta, LV_PART_MAIN);
     int32_t font_h = font ? lv_font_get_line_height(font) : 16;
     int32_t border_w = lv_obj_get_style_border_width(ctx->ta, LV_PART_MAIN);
 
-    // 精确推算：为了满足外部期望的目标总高度 h，内部纯文本上下两端所需的内边距
+    // Precisely derive the top/bottom padding the inner text needs to hit the target height h
     int32_t total_pad = h - font_h - (border_w * 2);
     if (total_pad < 0) total_pad = 0;
 
     int32_t pad_top = total_pad / 2;
     int32_t pad_bottom = total_pad - pad_top;
 
-    // 动态重设输入框的 Padding
+    // Dynamically reset the text area padding
     lv_obj_set_style_pad_top(ctx->ta, pad_top, 0);
     lv_obj_set_style_pad_bottom(ctx->ta, pad_bottom, 0);
     lv_obj_set_style_pad_left(ctx->ta, 4, 0);
     lv_obj_set_style_pad_right(ctx->ta, 4, 0);
 
-    // 绝杀：将输入框改回 LV_SIZE_CONTENT！
-    // 配合上面刚刚算好的 Padding，它的最终外壳物理高度会精确等于 h
-    // 并且因为高度是 CONTENT 自适应，内部纵向滚动行程（max_scroll_y）被死死卡在 0 像素
-    // 从而在物理层面彻底剥夺了文本框内部上下乱跳的可能。
+    // Final touch: set the text area back to LV_SIZE_CONTENT!
+    // Combined with the padding computed above, its final physical height equals h exactly,
+    // and since the height is CONTENT-sized, the internal vertical scroll range
+    // (max_scroll_y) is pinned to 0 px, which physically removes any chance of
+    // the text jumping up/down inside the box.
     lv_obj_set_height(ctx->ta, LV_SIZE_CONTENT);
 }

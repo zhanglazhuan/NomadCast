@@ -22,7 +22,7 @@ typedef struct {
 
 static CityPageCtx *g_active_city_ctx = NULL;
 
-/* ── 键盘显隐:点搜索栏弹出、点非键盘区域收起 ─────────────────────────────── */
+/* ── Keyboard show/hide: tap the search bar to pop it up, tap outside the keyboard to dismiss ─────────────────────────────── */
 
 static bool pt_in_area(const lv_point_t *pt, const lv_area_t *a) {
     return pt->x >= a->x1 && pt->x <= a->x2 && pt->y >= a->y1 && pt->y <= a->y2;
@@ -74,7 +74,7 @@ static void indev_press_filter(lv_event_t *e) {
     hide_keyboard(ctx);
 }
 
-/* ── 键盘中英切换 (左下角 中/EN 键) — copied from podcast view_search.c ───── */
+/* ── Keyboard Chinese/English toggle (bottom-left 中/EN key) — copied from podcast view_search.c ───── */
 
 #define KB_LANG_BTN "中/EN"
 #define KB_POP(w)   (LV_BUTTONMATRIX_CTRL_POPOVER | (w))
@@ -116,7 +116,7 @@ static void on_kb_lang(lv_event_t *e) {
     }
 }
 
-/* ── 搜索 / 选择 / 自动定位 ───────────────────────────────────────────────── */
+/* ── Search / select / auto-locate ───────────────────────────────────────────────── */
 
 static void do_search(const char *query) {
     if (!query || !query[0]) return;
@@ -182,7 +182,7 @@ static lv_obj_t *build_city_page(struct WeatherApp *app, void *user_data) {
     if (m && m->use_ip) lv_obj_add_state(sw, LV_STATE_CHECKED);
     lv_obj_add_event_cb(sw, on_auto_switch, LV_EVENT_VALUE_CHANGED, NULL);
 
-    /* ── search bar (自动定位开关正下方,键盘/候选栏在其下方,不遮挡) ── */
+    /* ── search bar (directly below the auto-locate toggle, keyboard / candidate bar below it, not overlapping) ── */
     lv_obj_t *search_bar = lv_obj_create(cont);
     lv_obj_set_size(search_bar, LV_PCT(100), 44);
     lv_obj_set_style_border_width(search_bar, 0, 0);
@@ -248,8 +248,8 @@ static lv_obj_t *build_city_page(struct WeatherApp *app, void *user_data) {
     lv_obj_t *kb = lv_keyboard_create(page.screen);
     lv_obj_add_flag(kb, LV_OBJ_FLAG_FLOATING);
     lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
-    /* 默认键盘高度=屏高50%(160px),候选栏浮在其上会盖到搜索框;
-     * 压到 140px 让「键盘+候选栏」整体落在搜索框下方,不遮挡输入框。 */
+    /* Default keyboard height = 50% of screen height (160px); the candidate bar floats over it and would cover the search box;
+     * pressing it down to 140px keeps the whole "keyboard + candidate bar" below the search box, without covering the input box. */
     lv_obj_set_height(kb, 140);
     lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_set_style_pad_all(kb, 0, 0);
@@ -257,7 +257,7 @@ static lv_obj_t *build_city_page(struct WeatherApp *app, void *user_data) {
     lv_obj_t *ime = lv_ime_pinyin_create(page.screen);
     if (g_cjk_font) lv_obj_set_style_text_font(ime, g_cjk_font, 0);
     lv_ime_pinyin_set_keyboard(ime, kb);
-    lv_ime_pinyin_set_dict(ime, (lv_pinyin_dict_t *)g_pinyin_zh_cn_dict);   /* 简体优先 */
+    lv_ime_pinyin_set_dict(ime, (lv_pinyin_dict_t *)g_pinyin_zh_cn_dict);   /* Simplified Chinese first */
     lv_keyboard_set_textarea(kb, ta);
 
     lv_obj_t *cand = lv_ime_pinyin_get_cand_panel(ime);

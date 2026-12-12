@@ -1,6 +1,6 @@
 /**
  * @file view_about.c
- * @brief 关于本机 — 显示设备ID / 名称 / 版本号等
+ * @brief About — shows device ID / name / version, etc.
  */
 #include <stdio.h>
 #include <string.h>

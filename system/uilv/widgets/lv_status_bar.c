@@ -1,11 +1,11 @@
 /**
  * @file lv_status_bar.c
- * @brief 全局状态栏 — 单例，位于 lv_layer_top()，跨页面共享。
+ * @brief Global status bar — singleton on lv_layer_top(), shared across pages.
  *
- * 监听 app_event:
- *   APP_EVENT_CLOCK_TICK       → 更新时间 HH:MM
- *   APP_EVENT_WIFI_CONNECTED   → 显示 WiFi 图标
- *   APP_EVENT_WIFI_DISCONNECTED → 隐藏 WiFi 图标
+ * Listens to app_event:
+ *   APP_EVENT_CLOCK_TICK       → update time HH:MM
+ *   APP_EVENT_WIFI_CONNECTED   → show WiFi icon
+ *   APP_EVENT_WIFI_DISCONNECTED → hide WiFi icon
  */
 #include "lv_status_bar.h"
 #include "app_event.h"
@@ -15,7 +15,7 @@
 
 static const char *TAG = "status_bar";
 
-/* ── 图标资源 ──────────────────────────────────────────────────────────── */
+/* ── Icon assets ────────────────────────────────────────────────────────── */
 extern const lv_image_dsc_t ic_timer;
 extern const lv_image_dsc_t ic_downloading;
 extern const lv_image_dsc_t ic_wifi;
@@ -29,14 +29,14 @@ extern const lv_image_dsc_t ic_battery_android_6;
 extern const lv_image_dsc_t ic_battery_android_full;
 extern const lv_image_dsc_t ic_battery_android_bolt;
 
-/* ── 内部常量 ───────────────────────────────────────────────────────────── */
+/* ── Internal constants ─────────────────────────────────────────────────── */
 
 #define TEXT_COLOR   0x333333
 #define LINE_COLOR   0xCCCCCC
 #define TEXT_FONT    &lv_font_montserrat_14
 #define STATUS_ICON_SIZE 16   /* icons are 24×24 assets, scaled down to fit */
 
-/* ── 全局单例 ────────────────────────────────────────────────────────────── */
+/* ── Global singleton ───────────────────────────────────────────────────── */
 
 static lv_status_bar_t *s_global_sb = NULL;
 
@@ -140,13 +140,13 @@ static lv_status_bar_t *create_status_bar(void)
     lv_obj_set_flex_align(sb->bar, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    /* ── 左侧: 时间 ── */
+    /* ── Left: time ── */
     sb->time_label = lv_label_create(sb->bar);
     lv_label_set_text(sb->time_label, "--:--");
     lv_obj_set_style_text_color(sb->time_label, lv_color_hex(TEXT_COLOR), 0);
     lv_obj_set_style_text_font(sb->time_label, TEXT_FONT, 0);
 
-    /* ── 右侧: 状态图标组 ── */
+    /* ── Right: status icon group ── */
     lv_obj_t *icon_group = lv_obj_create(sb->bar);
     lv_obj_set_size(icon_group, LV_SIZE_CONTENT, LV_PCT(100));
     lv_obj_set_style_bg_opa(icon_group, LV_OPA_TRANSP, 0);
@@ -158,32 +158,32 @@ static lv_status_bar_t *create_status_bar(void)
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(icon_group, 2, 0);
 
-    /* 定时关机图标 (默认隐藏) */
+    /* Scheduled-shutdown icon (hidden by default) */
     sb->timer_icon = lv_image_create(icon_group);
     lv_image_set_src(sb->timer_icon, &ic_timer);
     size_status_icon(sb->timer_icon);
     lv_obj_add_flag(sb->timer_icon, LV_OBJ_FLAG_HIDDEN);
 
-    /* 下载速度文本 (默认隐藏, 位于下载图标左侧) */
+    /* Download speed text (hidden by default, left of the download icon) */
     sb->speed_label = lv_label_create(icon_group);
     lv_label_set_text(sb->speed_label, "");
     lv_obj_set_style_text_color(sb->speed_label, lv_color_hex(TEXT_COLOR), 0);
     lv_obj_set_style_text_font(sb->speed_label, TEXT_FONT, 0);
     lv_obj_add_flag(sb->speed_label, LV_OBJ_FLAG_HIDDEN);
 
-    /* 下载图标 (默认隐藏, 位于 WiFi 左侧) */
+    /* Download icon (hidden by default, left of WiFi) */
     sb->download_icon = lv_image_create(icon_group);
     lv_image_set_src(sb->download_icon, &ic_downloading);
     size_status_icon(sb->download_icon);
     lv_obj_add_flag(sb->download_icon, LV_OBJ_FLAG_HIDDEN);
 
-    /* WiFi 图标 (默认隐藏) */
+    /* WiFi icon (hidden by default) */
     sb->wifi_icon = lv_image_create(icon_group);
     lv_image_set_src(sb->wifi_icon, &ic_wifi);
     size_status_icon(sb->wifi_icon);
     lv_obj_add_flag(sb->wifi_icon, LV_OBJ_FLAG_HIDDEN);
 
-    /* 电池图标 (默认满电) */
+    /* Battery icon (full by default) */
     sb->battery_icon = lv_image_create(icon_group);
     lv_image_set_src(sb->battery_icon, &ic_battery_android_full);
     size_status_icon(sb->battery_icon);
@@ -195,7 +195,7 @@ static lv_status_bar_t *create_status_bar(void)
     return sb;
 }
 
-/* ── 公共接口 ───────────────────────────────────────────────────────────── */
+/* ── Public interface ───────────────────────────────────────────────────── */
 
 lv_status_bar_t *lv_status_bar_init(void)
 {
@@ -218,7 +218,7 @@ lv_status_bar_t *lv_status_bar_create(lv_obj_t *parent)
     return lv_status_bar_get();
 }
 
-/* ── 更新函数 ───────────────────────────────────────────────────────────── */
+/* ── Update functions ───────────────────────────────────────────────────── */
 
 void lv_status_bar_update_time(lv_status_bar_t *sb, int hour, int minute)
 {

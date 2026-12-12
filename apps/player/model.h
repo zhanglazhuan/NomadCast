@@ -11,8 +11,8 @@ struct PlayerApp;
 #define PLAYER_MAX_QUEUE 512
 
 typedef enum {
-    PLAYER_LOOP_SEQUENTIAL = 0,  /* 顺序播放 — advance through the folder, stop at end */
-    PLAYER_LOOP_SINGLE,          /* 单曲循环 — repeat the current track */
+    PLAYER_LOOP_SEQUENTIAL = 0,  /* Sequential playback — advance through the folder, stop at end */
+    PLAYER_LOOP_SINGLE,          /* Repeat single track — repeat the current track */
 } player_loop_mode_t;
 
 typedef struct PlayerModel {

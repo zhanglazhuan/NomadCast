@@ -6,7 +6,7 @@
 
 struct SettingsApp;
 
-/* ── WiFi 扫描结果 ─────────────────────────────────────────────────────────── */
+/* ── WiFi scan results ─────────────────────────────────────────────────────────── */
 
 /* MUST stay binary-identical to hal_wifi_ap_t (hal.h): model.c casts the
  * hal_wifi_scan() result array (hal_wifi_ap_t[]) straight to WifiNetwork*.
@@ -21,7 +21,7 @@ typedef struct {
     int8_t  rssi;             // raw RSSI in dBm (e.g. -45)
 } WifiNetwork;
 
-/* ── 设置数据 ──────────────────────────────────────────────────────────────── */
+/* ── Settings data ──────────────────────────────────────────────────────────────── */
 
 typedef struct SettingsModel {
     // General
@@ -55,13 +55,13 @@ typedef struct SettingsModel {
     bool update_checking;
 } SettingsModel;
 
-/* ── 预定义选项 ────────────────────────────────────────────────────────────── */
+/* ── Predefined options ────────────────────────────────────────────────────────────── */
 
 #define SETTINGS_LANGUAGE_COUNT 2
 extern const char* settings_language_labels[];
 extern const char* settings_language_options;
 
-/* ── 生命周期 ──────────────────────────────────────────────────────────────── */
+/* ── Lifecycle ──────────────────────────────────────────────────────────────── */
 
 void settings_model_init(struct SettingsApp* app);
 void settings_model_deinit(struct SettingsApp* app);

@@ -170,7 +170,7 @@ static void enter_power_off_sleep(bool low_battery)
      * for release. If the key is still held (HIGH), the EXT1 wake fires right
      * away; app_main then applies the separate power-on hold threshold. */
 
-    /* 配置 GPIO9(WAKEUP_MCU) 为输入+下拉,以便读取当前 USB 插入状态 */
+    /* Configure GPIO9 (WAKEUP_MCU) as input + pulldown to read the current USB plug state */
     {
         rtc_gpio_deinit(NOMADCAST_PIN_USB_WAKEUP);
         gpio_config_t usb_cfg = {
@@ -183,8 +183,10 @@ static void enter_power_off_sleep(bool low_battery)
         gpio_config(&usb_cfg);
     }
 
-    /* 唤醒源:电源键(GPIO5) + WAKEUP_MCU(GPIO9, 仅当 USB 当前未插入)。
-     * 若 USB 已插着(GPIO9 已为高),不把 GPIO9 加入唤醒源,否则进深睡后会立即唤醒。 */
+    /* Wake sources: power key (GPIO5) + WAKEUP_MCU (GPIO9, only when USB is not
+     * currently plugged in). If USB is already plugged (GPIO9 is high), do not
+     * add GPIO9 as a wake source, or the device would wake immediately after
+     * entering deep sleep. */
     rtc_gpio_deinit(NOMADCAST_PIN_KEY_POWER);
     gpio_config_t key_cfg = {};
     key_cfg.pin_bit_mask = BIT64(NOMADCAST_PIN_KEY_POWER);
@@ -376,21 +378,21 @@ static void on_key_event(input_event_t event, void *data)
 
 /* ======================================================================== */
 
-/* ---- 关机态唤醒后：检测是否持续按住电源键达到开机阈值 ---- */
+/* ---- After wake from power-off: check whether the power key is held long enough to power on ---- */
 static void check_power_on_hold(void)
 {
     if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_EXT1) {
-        return;   /* 非 EXT1 唤醒(如复位/USB-OTG)，直接返回 */
+        return;   /* Not an EXT1 wake (e.g. reset / USB-OTG) — nothing to do */
     }
 
-    /* WAKEUP_MCU(GPIO9) 插入唤醒 → 直接开机(亮屏由正常启动流程处理)，无需长按确认 */
+    /* WAKEUP_MCU (GPIO9) plug-in wake → boot directly (screen-on is handled by the normal startup flow); no long-press confirmation needed */
     if (esp_sleep_get_ext1_wakeup_status() & BIT64(NOMADCAST_PIN_USB_WAKEUP)) {
         ESP_LOGI(TAG, "Boot via USB plug-in");
         rtc_gpio_deinit(NOMADCAST_PIN_USB_WAKEUP);
         return;
     }
 
-    /* 重新配置 GPIO5 为普通输入（唤醒后由 RTC 模式恢复） */
+    /* Reconfigure GPIO5 as a normal input (restore from RTC mode after wake) */
     rtc_gpio_deinit(NOMADCAST_PIN_KEY_POWER);
     gpio_config_t key_cfg = {
         .pin_bit_mask = BIT64(NOMADCAST_PIN_KEY_POWER),
@@ -401,7 +403,7 @@ static void check_power_on_hold(void)
     };
     gpio_config(&key_cfg);
 
-    /* 循环检测 POWER_ON_LONG_PRESS_MS，看用户是否持续按住 */
+    /* Poll for POWER_ON_LONG_PRESS_MS to see whether the user keeps holding */
     bool long_pressed = true;
     int check_ticks = POWER_ON_LONG_PRESS_MS / 10;
     while (check_ticks-- > 0) {
@@ -412,7 +414,7 @@ static void check_power_on_hold(void)
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    /* 没按够开机阈值（短按误触）→ 重新打回深睡，保持关机状态 */
+    /* Held shorter than the power-on threshold (accidental short press) → go back to deep sleep and stay off */
     if (!long_pressed) {
         ESP_LOGI(TAG, "Boot canceled: key not held %d ms, returning to sleep",
                  POWER_ON_LONG_PRESS_MS);
@@ -424,7 +426,7 @@ static void check_power_on_hold(void)
 
     ESP_LOGI(TAG, "Power-on long press confirmed (%d ms), booting immediately...",
              POWER_ON_LONG_PRESS_MS);
-    /* 不再死等松手——开机免疫期(见 input.c)会吞掉松手时的误触短按 */
+    /* No longer wait for release — the boot immunity window (see input.c) swallows the stray short press on release */
 }
 
 /* ---- Application startup orchestration ---- */
@@ -445,7 +447,7 @@ static void board_power_init(void)
         .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&pwr);
-    gpio_set_level(PIN_EN_POWER, 1);    /* 全板外设电源 */
+    gpio_set_level(PIN_EN_POWER, 1);    /* board-wide peripheral power rail */
     nomadcast_display_power_on();
     hw_reset();
 }

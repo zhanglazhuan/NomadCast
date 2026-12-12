@@ -1,6 +1,6 @@
 /**
  * @file view_general.c
- * @brief General 设置页 — 时区 / 语言 / 时间格式 (12h/24h)
+ * @brief General settings page — timezone / language / time format (12h/24h)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +30,7 @@ extern const lv_font_t *g_cjk_font;
 static const char *TAG = "settings_reset";
 static lv_bottom_sheet_t *s_factory_reset_sheet = NULL;
 
-/* ── 时间格式 switch 回调 ──────────────────────────────────────────────────── */
+/* ── Time format switch callback ──────────────────────────────────────────────────── */
 
 static void on_time_format_switch(lv_event_t* e) {
     lv_obj_t* sw = lv_event_get_target(e);
@@ -38,7 +38,7 @@ static void on_time_format_switch(lv_event_t* e) {
     settings_model_set_time_format_24h(&g_settings_app, fmt24);
 }
 
-/* ── 图标大小变更回调 ────────────────────────────────────────────────────── */
+/* ── Icon size change callback ────────────────────────────────────────────────────── */
 
 static void on_icon_size_changed(lv_event_t* e) {
     lv_obj_t* dd = lv_event_get_target(e);
@@ -46,7 +46,7 @@ static void on_icon_size_changed(lv_event_t* e) {
     settings_model_set_icon_size(&g_settings_app, sel);
 }
 
-/* ── 时区变更回调 ──────────────────────────────────────────────────────────── */
+/* ── Timezone change callback ──────────────────────────────────────────────────────────── */
 
 static void on_timezone_changed(lv_event_t* e) {
     lv_obj_t* dd = lv_event_get_target(e);
@@ -60,7 +60,7 @@ static void on_timezone_changed(lv_event_t* e) {
     settings_model_set_timezone(&g_settings_app, country_timezone_tz_at(ci, sel));
 }
 
-/* ── 所在国家变更回调 ──────────────────────────────────────────────────────── */
+/* ── Country change callback ──────────────────────────────────────────────────────── */
 
 static void on_country_changed(lv_event_t* e) {
     lv_obj_t* dd = lv_event_get_target(e);
@@ -77,7 +77,7 @@ static void on_country_changed(lv_event_t* e) {
                                SETTINGS_PAGE_GENERAL, NULL);
 }
 
-/* ── 睡眠超时选择回调 ────────────────────────────────────────────────────── */
+/* ── Sleep timeout selection callback ────────────────────────────────────────────────────── */
 
 /* Dropdown index → minutes */
 static const int _sleep_timeout_values[] = {0, 1, 2, 5, 10, 15, 30, 60};
@@ -92,7 +92,7 @@ static void on_sleep_timeout_changed(lv_event_t* e) {
     }
 }
 
-/* ── 自动关机超时选择回调 ────────────────────────────────────────────────── */
+/* ── Auto power-off timeout selection callback ────────────────────────────────────────────────── */
 
 /* Dropdown index → minutes (0 = never) */
 static const int _power_off_values[] = {0, 5, 10, 15, 30, 60};
@@ -106,7 +106,7 @@ static void on_power_off_timeout_changed(lv_event_t* e) {
     }
 }
 
-/* ── 语言变更回调 ──────────────────────────────────────────────────────────── */
+/* ── Language change callback ──────────────────────────────────────────────────────────── */
 
 static void on_language_changed(lv_event_t* e) {
     lv_obj_t* dd = lv_event_get_target(e);
@@ -119,17 +119,17 @@ static void on_language_changed(lv_event_t* e) {
                                SETTINGS_PAGE_GENERAL, NULL);
 }
 
-/* ── 辅助: 下拉框统一挂 CJK 字体 ─────────────────────────────────────────────
- * 下拉列表 lv_dropdown_get_list() 通常挂在 lv_layer_top()，不继承 page.screen
- * 的 CJK 字体；翻译后的中文选项（时区/睡眠/关机/语言）会显示成方框，故按钮与
- * 列表都显式指定 g_cjk_font。 */
+/* ── Helper: attach the CJK font to dropdowns uniformly ─────────────────────────────────────────────
+ * The dropdown list (lv_dropdown_get_list()) is usually attached to lv_layer_top() and does not inherit page.screen
+ * 's CJK font; translated Chinese options (timezone / sleep / power-off / language) render as boxes, so both the button and
+ * the list explicitly set g_cjk_font. */
 static void dropdown_set_cjk(lv_obj_t* dd) {
     lv_obj_set_style_text_font(dd, g_cjk_font, 0);
     lv_obj_t* list = lv_dropdown_get_list(dd);
     if (list) lv_obj_set_style_text_font(list, g_cjk_font, 0);
 }
 
-/* ── 辅助: 创建一个设置行 ────────────────────────────────────────────────── */
+/* ── Helper: create a settings row ────────────────────────────────────────────────── */
 
 static lv_obj_t* create_setting_row(lv_obj_t* parent, const char* label) {
     lv_obj_t* row = lv_obj_create(parent);
@@ -150,7 +150,7 @@ static lv_obj_t* create_setting_row(lv_obj_t* parent, const char* label) {
     return row;
 }
 
-/* ── 恢复出厂设置 ────────────────────────────────────────────────────────── */
+/* ── Factory reset ────────────────────────────────────────────────────────── */
 
 static void remove_tree(const char *path)
 {
@@ -248,7 +248,7 @@ static void on_factory_reset_clicked(lv_event_t *e)
     lv_obj_center(x);
 }
 
-/* ── 构建 General 页面 ──────────────────────────────────────────────────────── */
+/* ── Build the General page ──────────────────────────────────────────────────────── */
 
 static lv_obj_t* build_general_page(struct SettingsApp* app, void* user_data) {
     (void)user_data;
@@ -263,7 +263,7 @@ static lv_obj_t* build_general_page(struct SettingsApp* app, void* user_data) {
     int lang = settings_model_get_language(app);
     bool fmt24 = settings_model_get_time_format_24h(app);
 
-    /* ── 所在国家 ── */
+    /* ── Country ── */
     char cc[8];
     flash_get_str("podcast", "country", cc, sizeof(cc), "cn");
     int country_idx = country_index_of(cc);
@@ -279,7 +279,7 @@ static lv_obj_t* build_general_page(struct SettingsApp* app, void* user_data) {
     dropdown_set_cjk(dd_country);
     lv_obj_add_event_cb(dd_country, on_country_changed, LV_EVENT_VALUE_CHANGED, NULL);
 
-    /* ── 时区 (跟随所在国家) ── */
+    /* ── Timezone (follows country) ── */
     const char *tz = settings_model_get_timezone(app);
     int tz_zone = country_timezone_index_of_tz(country_idx, tz);
     if (tz_zone < 0) tz_zone = 0;
@@ -294,7 +294,7 @@ static lv_obj_t* build_general_page(struct SettingsApp* app, void* user_data) {
     dropdown_set_cjk(dd_tz);
     lv_obj_add_event_cb(dd_tz, on_timezone_changed, LV_EVENT_VALUE_CHANGED, NULL);
 
-    /* ── 语言 ── */
+    /* ── Language ── */
     lv_obj_t* row_lang = create_setting_row(cont, tr(STR_LANGUAGE));
     lv_obj_t* dd_lang = lv_dropdown_create(row_lang);
     lv_dropdown_set_options(dd_lang, settings_language_options);
@@ -303,14 +303,14 @@ static lv_obj_t* build_general_page(struct SettingsApp* app, void* user_data) {
     dropdown_set_cjk(dd_lang);
     lv_obj_add_event_cb(dd_lang, on_language_changed, LV_EVENT_VALUE_CHANGED, NULL);
 
-    /* ── 时间格式 ── */
+    /* ── Time format ── */
     lv_obj_t* row_fmt = create_setting_row(cont, tr(STR_24H_FORMAT));
     lv_obj_t* sw_fmt = lv_switch_create(row_fmt);
     lv_obj_set_height(sw_fmt, 24);
     if (fmt24) lv_obj_add_state(sw_fmt, LV_STATE_CHECKED);
     lv_obj_add_event_cb(sw_fmt, on_time_format_switch, LV_EVENT_VALUE_CHANGED, NULL);
 
-    /* ── 图标大小 ── */
+    /* ── Icon size ── */
     int cur_icon_size = settings_model_get_icon_size(app);
     lv_obj_t* row_icon = create_setting_row(cont, tr(STR_ICON_SIZE));
     lv_obj_t* dd_icon = lv_dropdown_create(row_icon);
@@ -320,7 +320,7 @@ static lv_obj_t* build_general_page(struct SettingsApp* app, void* user_data) {
     dropdown_set_cjk(dd_icon);
     lv_obj_add_event_cb(dd_icon, on_icon_size_changed, LV_EVENT_VALUE_CHANGED, NULL);
 
-    /* ── 睡眠超时 ── */
+    /* ── Sleep timeout ── */
     int cur_timeout = settings_model_get_sleep_timeout(app);
     int dd_idx = 0;
     for (int i = 0; i < (int)(sizeof(_sleep_timeout_values) / sizeof(_sleep_timeout_values[0])); i++) {
@@ -335,7 +335,7 @@ static lv_obj_t* build_general_page(struct SettingsApp* app, void* user_data) {
     dropdown_set_cjk(dd_sleep);
     lv_obj_add_event_cb(dd_sleep, on_sleep_timeout_changed, LV_EVENT_VALUE_CHANGED, NULL);
 
-    /* ── 自动关机超时 ── */
+    /* ── Auto power-off timeout ── */
     int cur_power_off = settings_model_get_auto_power_off(app);
     int po_idx = 0;
     for (int i = 0; i < (int)(sizeof(_power_off_values) / sizeof(_power_off_values[0])); i++) {
@@ -350,7 +350,7 @@ static lv_obj_t* build_general_page(struct SettingsApp* app, void* user_data) {
     dropdown_set_cjk(dd_power);
     lv_obj_add_event_cb(dd_power, on_power_off_timeout_changed, LV_EVENT_VALUE_CHANGED, NULL);
 
-    /* ── 恢复出厂设置 ── */
+    /* ── Factory reset ── */
     lv_obj_t *row_reset = create_setting_row(cont, NULL);
     lv_obj_set_style_bg_opa(row_reset, LV_OPA_TRANSP, 0);
     lv_obj_t *btn_reset = lv_button_create(row_reset);

@@ -120,8 +120,8 @@ extern "C" {
  * Physical Keys (GPIO buttons)
  * ======================================================================== */
 
-#define NOMADCAST_PIN_KEY_VOL_DOWN   GPIO_NUM_6    /* Vol- : short=vol-, long=prev */
-#define NOMADCAST_PIN_KEY_VOL_UP     GPIO_NUM_4   /* Vol+ : short=vol+, long=next */
+#define NOMADCAST_PIN_KEY_VOL_DOWN   GPIO_NUM_6    /* Vol- : short=prev, long=vol- */
+#define NOMADCAST_PIN_KEY_VOL_UP     GPIO_NUM_4   /* Vol+ : short=next, long=vol+ */
 #define NOMADCAST_PIN_KEY_STOP       GPIO_NUM_7    /* Stop : short=play/pause */
 #define NOMADCAST_PIN_KEY_POWER      GPIO_NUM_5    /* Power: short=screen toggle, long=power off */
 

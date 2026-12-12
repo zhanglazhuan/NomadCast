@@ -18,11 +18,11 @@ extern "C" {
  * ======================================================================== */
 
 typedef enum {
-    INPUT_EVENT_VOL_DOWN,        /* Vol-  short press */
-    INPUT_EVENT_VOL_UP,          /* Vol+  short press */
+    INPUT_EVENT_VOL_DOWN,        /* Vol-  long press (hold) */
+    INPUT_EVENT_VOL_UP,          /* Vol+  long press (hold) */
     INPUT_EVENT_PLAY_PAUSE,      /* Stop  short press */
-    INPUT_EVENT_PREV_TRACK,      /* Vol-  long press */
-    INPUT_EVENT_NEXT_TRACK,      /* Vol+  long press */
+    INPUT_EVENT_PREV_TRACK,      /* Vol-  short press */
+    INPUT_EVENT_NEXT_TRACK,      /* Vol+  short press */
     INPUT_EVENT_SCREEN_TOGGLE,   /* PWR   short press */
     INPUT_EVENT_POWER_OFF,       /* PWR   long press */
 } input_event_t;
@@ -35,7 +35,7 @@ typedef void (*input_callback_t)(input_event_t event, void *user_data);
 
 #define INPUT_MAX_CALLBACKS 4
 
-/* 电源键长按阈值 (ms) */
+/* Power-key long-press thresholds (ms) */
 #define POWER_OFF_LONG_PRESS_MS  2500
 #define POWER_ON_LONG_PRESS_MS    800
 

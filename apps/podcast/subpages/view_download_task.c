@@ -1,9 +1,10 @@
 #include "../podcast_store.h"
 /**
  * @file view_download_task.c
- * @brief 下载任务页 — 统计卡片 + 表头(全选switch + 选中数) + 音频列表 + 批量操作
+ * @brief Download task page — stats card + header (select-all switch + selected count) + audio list + batch actions
  *
- * 参照 view_album.c 的曲目列表模式：上下文结构体管理 checkbox 数组和选中计数。
+ * Mirrors the track-list pattern from view_album.c: a context struct manages the
+ * checkbox array and selected count.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,16 +22,17 @@
 
 extern PodcastApp g_podcast_app;
 
-/* ---- 页面上下文 ---- */
+/* ---- Page context ---- */
 #define DL_PER_PAGE 20
-#define DL_ETA_REFRESH_MS 3000   /* "预计"刷新间隔：每 3s 重算一次 */
+#define DL_ETA_REFRESH_MS 3000   /* "ETA" refresh interval: recalculated every 3s */
 
-/* 任务行标题滚动区几何。行内容宽 = 240 - 2*8 (page.container pad_all=8)。 */
-#define DL_ROW_W       224   /* 行内容宽度 (px) */
-#define DL_TITLE_X      56   /* 标题区左偏移 */
-#define DL_STATUS_PAD    8   /* 状态文本右边距 */
-#define DL_STATUS_GAP    4   /* 标题区与状态文本之间的间隙 */
-#define DL_TITLE_MIN_W  24   /* 标题区最小宽度 */
+/* Geometry of the task-row title scroll area. Row content width = 240 - 2*8
+ * (page.container pad_all=8). */
+#define DL_ROW_W       224   /* row content width (px) */
+#define DL_TITLE_X      56   /* title-area left offset */
+#define DL_STATUS_PAD    8   /* status-text right padding */
+#define DL_STATUS_GAP    4   /* gap between title area and status text */
+#define DL_TITLE_MIN_W  24   /* minimum title-area width */
 
 typedef struct DownloadTaskPageCtx_s {
     struct PodcastApp* app;
@@ -52,17 +54,18 @@ typedef struct DownloadTaskPageCtx_s {
     lv_obj_t* page_label;
     lv_obj_t* prev_btn;
     lv_obj_t* next_btn;
-    /* 实时进度刷新：每可见行的状态标签 + 任务 id，供 lv_timer 更新 "%d%%" */
+    /* Live progress refresh: status label + task id per visible row, for the
+     * lv_timer to update "%d%%". */
     lv_obj_t* row_status_labels[DL_PER_PAGE];
     int       row_task_ids[DL_PER_PAGE];
     int       row_visible;
-    lv_obj_t* eta_label;        /* 统计卡片"预计"数值标签，供定时器刷新 */
+    lv_obj_t* eta_label;        /* stats-card "ETA" value label, refreshed by timer */
 } DownloadTaskPageCtx;
 
 static DownloadTaskPageCtx *s_active_dl_page = NULL;
-static lv_timer_t *s_dl_refresh_timer = NULL;   /* 单例：500ms 刷新下载百分比 */
-static uint32_t s_dl_eta_tick = 0;              /* ETA 刷新节拍计数（500ms/拍） */
-static bool s_dl_evt_registered = false;        /* download-complete 监听器只注册一次 */
+static lv_timer_t *s_dl_refresh_timer = NULL;   /* singleton: 500ms refresh of download percentage */
+static uint32_t s_dl_eta_tick = 0;              /* ETA refresh tick count (500ms per tick) */
+static bool s_dl_evt_registered = false;        /* download-complete listener registered only once */
 
 static void dl_prev_page(lv_event_t *e);
 static void dl_next_page(lv_event_t *e);
@@ -95,10 +98,12 @@ static void on_download_complete_event(app_event_t event, const void *data)
     page_navigator_navigate_to(&app->view->page_nav, app, PAGE_DOWNLOAD_TASK, NULL);
 }
 
-/* ---- 实时刷新下载百分比 ----
- * 下载 worker 在 CPU1 上更新 t->progress（8KB/块），本页只在构建时写一次 "%"，
- * 故需一个 500ms 定时器把 DOWNLOADING 行的百分比刷成最新值。单例定时器，随
- * 页面重建自动切到新的 s_active_dl_page；页面退出后靠 lv_obj_is_valid 短路。 */
+/* ---- Live refresh of download percentage ----
+ * The download worker updates t->progress on CPU1 (8KB per chunk), while this
+ * page writes "%" only once at build time, so a 500ms timer refreshes the
+ * DOWNLOADING rows' percentage to the latest value. Singleton timer that
+ * switches to the new s_active_dl_page on page rebuild; after page exit it
+ * short-circuits via lv_obj_is_valid. */
 static void dl_refresh_progress_cb(lv_timer_t* t) {
     (void)t;
     DownloadTaskPageCtx* ctx = s_active_dl_page;
@@ -110,7 +115,7 @@ static void dl_refresh_progress_cb(lv_timer_t* t) {
         lv_obj_t* lbl = ctx->row_status_labels[r];
         if (!lbl || !lv_obj_is_valid(lbl)) continue;
         int id = ctx->row_task_ids[r];
-        /* 按 id 找到任务，只刷新 DOWNLOADING 行的 "%"（其余状态文本不变） */
+        /* Find the task by id, refresh only DOWNLOADING rows' "%" (other status text unchanged) */
         for (int i = 0; i < m->download_task_count; i++) {
             if (m->download_tasks[i].id == id &&
                 m->download_tasks[i].status == DOWNLOAD_STATUS_DOWNLOADING) {
@@ -123,7 +128,7 @@ static void dl_refresh_progress_cb(lv_timer_t* t) {
         }
     }
 
-    /* 每 DL_ETA_REFRESH_MS 刷新一次"预计"：剩余字节 / 实测网速 */
+    /* Refresh the "ETA" every DL_ETA_REFRESH_MS: remaining bytes / measured throughput */
     if (++s_dl_eta_tick >= (DL_ETA_REFRESH_MS / 500)) {
         s_dl_eta_tick = 0;
         if (ctx->eta_label && lv_obj_is_valid(ctx->eta_label)) {
@@ -167,15 +172,17 @@ static void on_sheet_cancel(lv_event_t* e) {
     }
 }
 
-/* ---- 辅助: 预估耗时 (基于实测网速) ----
- * ETA = 剩余字节 / 实测平均吞吐。正在下载的任务用精确剩余字节；排队中的任务
- * 用 时长 × 实测"每音频秒字节数" 估算大小。首个采样到来前用保守默认值兜底。 */
+/* ---- Helper: estimate remaining time (from measured throughput) ----
+ * ETA = remaining bytes / measured average throughput. The in-flight task uses
+ * its exact remaining bytes; queued tasks estimate size as duration x measured
+ * "bytes per audio second". Falls back to conservative defaults before the
+ * first sample arrives. */
 static void calc_est_time(struct PodcastApp* app, char* buf, int buf_size) {
     int avg_bps = podcast_dl_avg_speed_bps();
-    if (avg_bps <= 0) avg_bps = 200 * 1024;         /* ~200 KB/s 假定 WiFi 吞吐 */
+    if (avg_bps <= 0) avg_bps = 200 * 1024;         /* ~200 KB/s assumed WiFi throughput */
 
     int bps_audio = podcast_dl_bytes_per_audio_sec();
-    if (bps_audio <= 0) bps_audio = 16 * 1024;      /* ~128 kbps 回退码率 */
+    if (bps_audio <= 0) bps_audio = 16 * 1024;      /* ~128 kbps fallback bitrate */
 
     int active_id = podcast_dl_current_task_id();
 
@@ -185,7 +192,7 @@ static void calc_est_time(struct PodcastApp* app, char* buf, int buf_size) {
         const DownloadTask* t = &app->model->download_tasks[i];
         if (t->status == DOWNLOAD_STATUS_DOWNLOADING && t->id == active_id) {
             int rem = podcast_dl_current_remaining_bytes();
-            /* 服务器给了 Content-Length → 精确剩余；否则按剩余时长比例估算 */
+            /* Server gave Content-Length → exact remaining; otherwise estimate by remaining-duration ratio */
             remaining_bytes += rem > 0
                 ? rem
                 : (int64_t)t->duration_sec * (100 - t->progress) / 100 * bps_audio;
@@ -211,7 +218,7 @@ static void calc_est_time(struct PodcastApp* app, char* buf, int buf_size) {
     }
 }
 
-/* ---- 辅助: 统计各状态数量 ---- */
+/* ---- Helper: count tasks by status ---- */
 static void count_statuses(struct PodcastApp* app, int* pending, int* completed,
                            int* failed) {
     (void)app;
@@ -220,7 +227,7 @@ static void count_statuses(struct PodcastApp* app, int* pending, int* completed,
     *pending = counts.pending; *completed = counts.completed; *failed = counts.failed;
 }
 
-/* ---- 全选 / 全不选 ---- */
+/* ---- Select all / none ---- */
 static void set_all_checked(DownloadTaskPageCtx* ctx, bool val) {
     for (int i = 0; i < ctx->task_count; i++) {
         ctx->task_checked[i] = val;
@@ -231,19 +238,20 @@ static void set_all_checked(DownloadTaskPageCtx* ctx, bool val) {
     }
 }
 
-/* ---- 更新选中计数 & 操作栏可见性 ---- */
+/* ---- Update selected count & action-bar visibility ---- */
 static void update_sel_label(DownloadTaskPageCtx* ctx) {
     int n = 0;
     for (int i = 0; i < ctx->task_count; i++)
         if (ctx->task_checked[i]) n++;
 
-    /* 更新选中数标签 */
+    /* Update selected-count label */
     if (ctx->sel_label) {
         lv_label_set_text_fmt(ctx->sel_label, "%d", n);
     }
 
-    /* Delete 对任意选中项都生效（已完成→删记录留文件；下载中→取消并删半成品），
-     * 故只要有选中就显示操作栏。 */
+    /* Delete applies to any selected item (completed→drop record keep file;
+     * downloading→cancel and delete partial), so show the bar whenever anything
+     * is selected. */
     if (n > 0) {
         lv_obj_clear_flag(ctx->action_bar, LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -251,7 +259,7 @@ static void update_sel_label(DownloadTaskPageCtx* ctx) {
     }
 }
 
-/* ---- 全选 switch 回调 ---- */
+/* ---- Select-all switch callback ---- */
 static void on_select_all_switch(lv_event_t* e) {
     DownloadTaskPageCtx* ctx = lv_event_get_user_data(e);
     lv_obj_t* sw = lv_event_get_current_target_obj(e);
@@ -259,7 +267,7 @@ static void on_select_all_switch(lv_event_t* e) {
     update_sel_label(ctx);
 }
 
-/* ---- checkbox 变更回调 ---- */
+/* ---- Checkbox change callback ---- */
 static void on_checkbox_changed(lv_event_t* e) {
     lv_obj_t* cb = lv_event_get_current_target_obj(e);
     int idx = (int)(uintptr_t)lv_obj_get_user_data(cb);
@@ -268,8 +276,9 @@ static void on_checkbox_changed(lv_event_t* e) {
     update_sel_label(ctx);
 }
 
-/* ---- 删除确认回调 ----
- * 已完成 → 删记录、保留音频文件；下载中/等待中 → 取消并删半成品文件。 */
+/* ---- Delete-confirm callback ----
+ * Completed → drop record, keep audio file; downloading/pending → cancel and
+ * delete the partial file. */
 static void on_delete_confirm(lv_event_t* e) {
     DownloadTaskPageCtx* ctx = lv_event_get_user_data(e);
     if (ctx && ctx->confirm_sheet) {
@@ -279,8 +288,8 @@ static void on_delete_confirm(lv_event_t* e) {
     if (!ctx) return;
     int total = ctx->task_count;
     if (total <= 0) return;
-    int* keep_file_ids = (int*)malloc(sizeof(int) * total);  /* 删记录、留文件 */
-    int* purge_ids     = (int*)malloc(sizeof(int) * total);  /* 取消、删半成品 */
+    int* keep_file_ids = (int*)malloc(sizeof(int) * total);  /* drop record, keep file */
+    int* purge_ids     = (int*)malloc(sizeof(int) * total);  /* cancel, delete partial */
     if (!keep_file_ids || !purge_ids) { free(keep_file_ids); free(purge_ids); return; }
     int nk = 0, np = 0;
     for (int i = 0; i < total; i++) {
@@ -290,10 +299,11 @@ static void on_delete_confirm(lv_event_t* e) {
         if (s == DOWNLOAD_STATUS_PENDING || s == DOWNLOAD_STATUS_DOWNLOADING)
             purge_ids[np++] = id;
         else
-            keep_file_ids[nk++] = id;   /* COMPLETED / FAILED：仅移除记录 */
+            keep_file_ids[nk++] = id;   /* COMPLETED / FAILED: remove record only */
     }
-    /* 先取消下载中/等待中（中止在传、删半成品文件），再移除已完成记录（保留音频）。
-     * 两者都清持久化 JSON + 内存记录，按 id 匹配，互不影响。 */
+    /* Cancel downloading/pending first (abort transfer, delete partial), then
+     * remove completed records (keep audio). Both clear the persisted JSON and
+     * the in-RAM record, matched by id, independently. */
     if (np > 0) podcast_controller_cancel_download_tasks(ctx->app, purge_ids, np);
     if (nk > 0) podcast_controller_delete_download_records(ctx->app, keep_file_ids, nk);
     if (np > 0 || nk > 0)
@@ -302,7 +312,7 @@ static void on_delete_confirm(lv_event_t* e) {
     free(purge_ids);
 }
 
-/* ---- Pause / Resume 按钮 ---- */
+/* ---- Pause / Resume button ---- */
 static void on_pause_resume_clicked(lv_event_t* e) {
     DownloadTaskPageCtx* ctx = lv_event_get_user_data(e);
     struct PodcastApp *app = ctx ? ctx->app : NULL;
@@ -319,7 +329,7 @@ static void on_pause_resume_clicked(lv_event_t* e) {
     }
 }
 
-/* ---- 删除按钮: 弹出二次确认 ---- */
+/* ---- Delete button: pop up confirmation ---- */
 static void on_delete_clicked(lv_event_t* e) {
     DownloadTaskPageCtx* ctx = lv_event_get_user_data(e);
     lv_obj_t* scr = lv_screen_active();
@@ -354,7 +364,7 @@ static void on_delete_clicked(lv_event_t* e) {
     lv_obj_center(cl);
 }
 
-/* ---- 构建统计卡片 ---- */
+/* ---- Build stats card ---- */
 static lv_obj_t* build_stats_card(lv_obj_t* parent, struct PodcastApp* app, DownloadTaskPageCtx* ctx) {
     lv_obj_t* card = lv_obj_create(parent);
     lv_obj_set_size(card, LV_PCT(100), 64);
@@ -396,7 +406,7 @@ static lv_obj_t* build_stats_card(lv_obj_t* parent, struct PodcastApp* app, Down
         lv_color_t vcolor = (i == 2 && failed > 0)
                           ? lv_color_hex(0xD32F2F) : lv_color_hex(0x1976D2);
         lv_obj_set_style_text_color(v, vcolor, 0);
-        if (i == 3) ctx->eta_label = v;   /* 记住"预计"标签，供定时器刷新 */
+        if (i == 3) ctx->eta_label = v;   /* remember the "ETA" label for timer refresh */
 
         lv_obj_t* l = lv_label_create(item);
         lv_label_set_text(l, labels[i]);
@@ -406,7 +416,7 @@ static lv_obj_t* build_stats_card(lv_obj_t* parent, struct PodcastApp* app, Down
     return card;
 }
 
-/* ---- 构建表头 (全选 switch | ALL | Title | Status) ---- */
+/* ---- Build list header (select-all switch | ALL | Title | Status) ---- */
 static lv_obj_t* build_list_header(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     lv_obj_t* hdr = lv_obj_create(parent);
     lv_obj_set_size(hdr, LV_PCT(100), 28);
@@ -414,7 +424,7 @@ static lv_obj_t* build_list_header(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     lv_obj_set_style_bg_color(hdr, lv_color_hex(0xFAFAFA), 0);
     lv_obj_set_style_pad_all(hdr, 0, 0);
 
-    /* 全选 switch */
+    /* Select-all switch */
     lv_obj_t* sw = lv_switch_create(hdr);
     lv_obj_set_size(sw, 40, 22);
     lv_obj_align(sw, LV_ALIGN_LEFT_MID, 4, 0);
@@ -459,7 +469,7 @@ static lv_obj_t* build_list_header(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     lv_obj_add_event_cb(ctx->prev_btn, dl_prev_page, LV_EVENT_CLICKED, ctx);
     lv_obj_add_event_cb(ctx->next_btn, dl_next_page, LV_EVENT_CLICKED, ctx);
 
-    /* Status 列头 */
+    /* Status column header */
     lv_obj_t* sh = lv_label_create(hdr);
     lv_label_set_text(sh, tr(STR_STATUS));
     lv_obj_align(sh, LV_ALIGN_RIGHT_MID, -8, 0);
@@ -469,7 +479,7 @@ static lv_obj_t* build_list_header(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     return hdr;
 }
 
-/* ---- 分页 ---- */
+/* ---- Pagination ---- */
 
 static void dl_prev_page(lv_event_t *e) {
     DownloadTaskPageCtx *ctx = lv_event_get_user_data(e);
@@ -480,7 +490,7 @@ static void dl_next_page(lv_event_t *e) {
     if (ctx && ctx->cur_page < ctx->total_pages - 1) { ctx->page_cursor = ctx->task_count ? ctx->page_tasks[ctx->task_count-1].id : 0; ctx->page_previous = false; ctx->cur_page++; build_task_list(ctx->list_container, ctx); }
 }
 
-/* ---- 构建单个下载任务行 ---- */
+/* ---- Build a single download-task row ---- */
 static lv_obj_t* build_task_row(lv_obj_t* parent, const DownloadTask* task, int index,
                                  int row_idx, DownloadTaskPageCtx* ctx) {
     lv_obj_t* row = lv_obj_create(parent);
@@ -498,7 +508,7 @@ static lv_obj_t* build_task_row(lv_obj_t* parent, const DownloadTask* task, int 
     lv_obj_add_event_cb(cb, on_checkbox_changed, LV_EVENT_VALUE_CHANGED, ctx);
     ctx->task_cbs[index] = cb;
 
-    /* 序号 */
+    /* Index */
     char num_buf[12];
     snprintf(num_buf, sizeof(num_buf), "%02d", index + 1);
     lv_obj_t* num = lv_label_create(row);
@@ -506,7 +516,7 @@ static lv_obj_t* build_task_row(lv_obj_t* parent, const DownloadTask* task, int 
     lv_obj_align(num, LV_ALIGN_LEFT_MID, 32, 0);
     lv_obj_set_style_text_color(num, lv_color_hex(0x999999), 0);
 
-    /* 状态区 (右对齐) — 先确定状态文本，标题区宽度据此收缩 */
+    /* Status area (right-aligned) — determine the status text first; the title width shrinks accordingly */
     uint32_t status_color;
     const char* status_text;
     char pct_buf[12];
@@ -536,15 +546,17 @@ static lv_obj_t* build_task_row(lv_obj_t* parent, const DownloadTask* task, int 
     lv_obj_set_style_text_color(st, lv_color_hex(status_color), 0);
     lv_obj_set_style_text_font(st, g_cjk_font, 0);
 
-    /* 记录状态标签 + 任务 id，供 500ms 定时器刷新 DOWNLOADING 行的 "%" */
+    /* Record status label + task id for the 500ms timer to refresh DOWNLOADING rows' "%" */
     if (row_idx >= 0 && row_idx < DL_PER_PAGE) {
         ctx->row_status_labels[row_idx] = st;
         ctx->row_task_ids[row_idx]     = task->id;
     }
 
-    /* 标题 (曲目名) — 放进固定宽度的裁剪滚动区，长标题横向滚动，不与状态/百分比重叠。
-     * 预留状态区宽度 = max(当前状态文本, "100%")：百分比会从 1 位涨到 3 位，右对齐
-     * 标签向左扩张，若只按当前文本（如 "0%"）预留就会和标题重叠。 */
+    /* Title (track name) — placed in a fixed-width clipped scroll area so long
+     * titles scroll horizontally without overlapping the status/percentage.
+     * Reserved status width = max(current status text, "100%"): the percentage
+     * grows from 1 to 3 digits, the right-aligned label expands leftward, and
+     * reserving only the current text (e.g. "0%") would overlap the title. */
     lv_point_t tsz, ssz, psz;
     lv_text_get_size(&tsz, task->episode_title, g_cjk_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
     lv_text_get_size(&ssz, status_text, g_cjk_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
@@ -560,7 +572,7 @@ static lv_obj_t* build_task_row(lv_obj_t* parent, const DownloadTask* task, int 
     lv_obj_set_style_border_width(title_box, 0, 0);
     lv_obj_set_style_bg_opa(title_box, LV_OPA_TRANSP, 0);
     lv_obj_clear_flag(title_box, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(title_box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);  /* 裁剪超出的标题文本 */
+    lv_obj_clear_flag(title_box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);  /* clip overflowing title text */
 
     lv_obj_t* title = lv_label_create(title_box);
     lv_label_set_text(title, task->episode_title);
@@ -568,9 +580,9 @@ static lv_obj_t* build_task_row(lv_obj_t* parent, const DownloadTask* task, int 
     lv_obj_set_style_text_color(title, lv_color_hex(0x333333), 0);
     lv_obj_align(title, LV_ALIGN_LEFT_MID, 0, 0);
 
-    /* 标题过长 → 横向滚动到尾部展示完整标题，停 2s 后回到起点循环 */
+    /* Title too long → scroll to the end to reveal the full title, pause 2s, then loop back to the start */
     if (tsz.x > title_w) {
-        int32_t scroll_end = title_w - tsz.x;       /* 负值：向左滚动 */
+        int32_t scroll_end = title_w - tsz.x;       /* negative: scroll left */
         uint32_t dur = (uint32_t)(-scroll_end) * 12; /* ~12 ms/px */
         if (dur < 800) dur = 800;
 
@@ -585,7 +597,7 @@ static lv_obj_t* build_task_row(lv_obj_t* parent, const DownloadTask* task, int 
         lv_anim_start(&a);
     }
 
-    /* 底部分隔线 */
+    /* Bottom divider */
     lv_obj_t* line = lv_obj_create(row);
     lv_obj_set_size(line, LV_PCT(100), 1);
     lv_obj_align(line, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -595,7 +607,7 @@ static lv_obj_t* build_task_row(lv_obj_t* parent, const DownloadTask* task, int 
     return row;
 }
 
-/* ---- 构建音频列表 ---- */
+/* ---- Build the audio list ---- */
 static lv_obj_t* build_task_list(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     lv_obj_clean(parent);
     ctx->list_container = parent;
@@ -641,9 +653,10 @@ static lv_obj_t* build_task_list(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     return parent;
 }
 
-/* ---- 构建底部操作栏 (选中数 | spacer | Delete) ----
- * 与 view_channel.c 的 bar4 一致：挂在 page.screen 上、FLOATING 浮动图层、
- * 吸底对齐，浮在列表之上，避免被 flex 布局挤出屏幕外截断。 */
+/* ---- Build bottom action bar (selected count | spacer | Delete) ----
+ * Matches view_channel.c's bar4: attached to page.screen as a FLOATING layer,
+ * bottom-aligned, floating above the list so the flex layout can't push it off
+ * screen and clip it. */
 static lv_obj_t* build_action_bar(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     lv_obj_t* bar = lv_obj_create(parent);
     lv_obj_set_size(bar, LV_PCT(100), 40);
@@ -662,19 +675,19 @@ static lv_obj_t* build_action_bar(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
     lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, 0);
 
-    /* 选中计数 */
+    /* Selected count */
     ctx->sel_label = lv_label_create(bar);
     lv_obj_set_width(ctx->sel_label, 30);
     lv_label_set_text(ctx->sel_label, "0");
     lv_obj_set_style_text_align(ctx->sel_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(ctx->sel_label, lv_color_hex(0x1976D2), 0);
 
-    /* 弹性空白 */
+    /* Flexible spacer */
     lv_obj_t* sp = lv_obj_create(bar);
     lv_obj_remove_style_all(sp);
     lv_obj_set_flex_grow(sp, 1);
 
-    /* Delete 按钮：已完成→删记录保留文件；下载中/等待中→取消并删半成品文件 */
+    /* Delete button: completed→drop record keep file; downloading/pending→cancel and delete partial */
     ctx->delete_btn = lv_button_create(bar);
     lv_obj_set_size(ctx->delete_btn, 80, 28);
     lv_obj_set_style_bg_color(ctx->delete_btn, lv_color_hex(0xE53935), 0);
@@ -685,7 +698,7 @@ static lv_obj_t* build_action_bar(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     lv_obj_center(dl);
     lv_obj_set_style_text_color(dl, lv_color_hex(0xFFFFFF), 0);
 
-    /* Pause / Resume 按钮 — 在 Delete 右侧 */
+    /* Pause / Resume button — to the right of Delete */
     ctx->pause_btn = lv_button_create(bar);
     lv_obj_set_size(ctx->pause_btn, 80, 28);
     lv_obj_set_style_bg_color(ctx->pause_btn,
@@ -703,7 +716,7 @@ static lv_obj_t* build_action_bar(lv_obj_t* parent, DownloadTaskPageCtx* ctx) {
     return bar;
 }
 
-/* ---- 页面主构建函数 ---- */
+/* ---- Main page build function ---- */
 static lv_obj_t* build_download_task_page(struct PodcastApp* app, void* user_data) {
     (void)user_data;
     Page page = lv_page_create(tr(STR_DOWNLOAD_TASK), true, page_navigator_navigate_back, &app->view->page_nav);
@@ -723,11 +736,11 @@ static lv_obj_t* build_download_task_page(struct PodcastApp* app, void* user_dat
     lv_obj_set_style_bg_color(page.container, lv_color_hex(0xF5F5F5), 0);
     lv_obj_set_style_pad_all(page.container, 8, 0);
     lv_obj_set_style_pad_row(page.container, 6, 0);
-    /* 整个页面固定不滚动：只有下方的音频列表(list_container)可垂直滚动 */
+    /* Whole page is fixed (non-scrolling): only the audio list below (list_container) scrolls vertically */
     lv_obj_set_scroll_dir(page.container, LV_DIR_NONE);
     lv_obj_set_scroll_dir(page.screen, LV_DIR_NONE);
 
-    /* 上下文 */
+    /* Context */
     DownloadTaskPageCtx* ctx = malloc(sizeof(DownloadTaskPageCtx));
     if (!ctx) { lv_obj_delete(page.screen); return NULL; }
     memset(ctx, 0, sizeof(DownloadTaskPageCtx));
@@ -736,20 +749,22 @@ static lv_obj_t* build_download_task_page(struct PodcastApp* app, void* user_dat
      * checkbox arrays exactly once when the screen is async-deleted. */
     lv_obj_add_event_cb(page.screen, on_dl_page_delete, LV_EVENT_DELETE, ctx);
 
-    /* 统计卡片 */
+    /* Stats card */
     build_stats_card(page.container, app, ctx);
 
-    /* 表头 (全选 switch | ALL | Title | Status) */
+    /* Header (select-all switch | ALL | Title | Status) */
     build_list_header(page.container, ctx);
 
-    /* 音频列表 — 固定高度(容器高 − 统计卡片64 − 表头28 − 内边距16 − 行距12)。
-     * 不用 flex_grow：本工程 LVGL 下 flex-grow 对高度不生效，列表会按内容
-     * (每页 20 行×32px=640px) 撑高，导致容器溢出 → 整页跟着滚动。 */
+    /* Audio list — fixed height (container height − stats card 64 − header 28 −
+     * padding 16 − row gap 12). Not flex_grow: in this project's LVGL build
+     * flex-grow has no effect on height, so the list would size to its content
+     * (20 rows × 32px = 640px per page), overflow the container, and scroll the
+     * whole page. */
     int list_h = lv_display_get_vertical_resolution(lv_display_get_default())
-                 - LV_STATUS_BAR_HEIGHT      /* 24 状态栏占位 */
-                 - LV_PAGE_HEADER_HEIGHT     /* 28 页面 header */
-                 - 64                        /* 统计卡片 */
-                 - 28                        /* 表头 */
+                 - LV_STATUS_BAR_HEIGHT      /* 24 status-bar spacer */
+                 - LV_PAGE_HEADER_HEIGHT     /* 28 page header */
+                 - 64                        /* stats card */
+                 - 28                        /* header */
                  - 16                        /* container pad_all 8×2 */
                  - 12;                       /* container pad_row 6×2 */
     if (list_h < 40) list_h = 40;
@@ -758,20 +773,22 @@ static lv_obj_t* build_download_task_page(struct PodcastApp* app, void* user_dat
     lv_obj_set_style_border_width(list_container, 0, 0);
     lv_obj_set_style_bg_color(list_container, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_pad_all(list_container, 0, 0);
-    /* 底部预留操作栏高度：勾选后操作栏浮在列表之上（吸底），若不加内边距，
-     * 滚动到底时最后一条会被操作栏遮住。44px 覆盖 40px 栏高 + 阴影余量。 */
+    /* Reserve bottom height for the action bar: once checked, the bar floats
+     * over the list (bottom-anchored); without this padding the last row is
+     * covered when scrolled to the bottom. 44px covers the 40px bar + shadow. */
     lv_obj_set_style_pad_bottom(list_container, 44, 0);
     lv_obj_set_flex_flow(list_container, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scroll_dir(list_container, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list_container, LV_SCROLLBAR_MODE_AUTO);
     build_task_list(list_container, ctx);
 
-    /* 操作栏 — 浮动吸底图层，挂在 page.screen 上（而非 flex 容器），
-     * 浮在列表之上，避免按钮被 flex 布局挤出屏幕截断。
+    /* Action bar — floating bottom-anchored layer, attached to page.screen
+     * (not the flex container), floating above the list so the buttons are not
+     * pushed off screen and clipped by the flex layout.
      * (Must be created after the list so ctx->action_bar is valid.) */
     build_action_bar(page.screen, ctx);
 
-    /* 500ms 定时器实时刷新下载百分比（单例，随页面重建自动切到新 ctx） */
+    /* 500ms timer live-refreshes download percentage (singleton, switches to the new ctx on page rebuild) */
     if (!s_dl_refresh_timer)
         s_dl_refresh_timer = lv_timer_create(dl_refresh_progress_cb, 500, NULL);
 

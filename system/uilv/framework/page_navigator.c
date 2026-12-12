@@ -86,7 +86,7 @@ bool page_navigator_navigate_pop(page_navigator_t *nav, app_handle_t app)
 	int prev_id = nav->stack[nav->stack_top];
 	nav->stack_top--;
 
-	/* 旧上下文由旧 screen 的 LV_EVENT_DELETE 回调释放 */
+	/* Old context is freed by the old screen's LV_EVENT_DELETE callback */
 	nav->nav_ctx = NULL;
 
 	page_builder_cb_t builder = find_builder(nav, prev_id);

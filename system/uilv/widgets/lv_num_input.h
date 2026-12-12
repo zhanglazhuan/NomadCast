@@ -8,28 +8,28 @@ extern "C" {
 #include <lvgl.h>
 
 /**
- * @brief 创建数字输入组件
- * @param parent      父容器
- * @param title       标题 (NULL = 不显示)
- * @param initial_val 初始值
- * @param step        步长
- * @param unit        单位文本 (NULL = 不显示)
- * @param min         最小值 (减到该值后不再减小，输入框也钳位到该值)
- * @return 组件根对象
+ * @brief Create a number input widget
+ * @param parent      Parent container
+ * @param title       Title (NULL = hidden)
+ * @param initial_val Initial value
+ * @param step        Step size
+ * @param unit        Unit text (NULL = hidden)
+ * @param min         Minimum value (decrement stops here; the text box is also clamped to it)
+ * @return Widget root object
  */
 lv_obj_t * lv_number_input_create(lv_obj_t * parent, const char * title, int initial_val, int step, const char * unit, int min);
 
 /**
- * @brief 设置组件高度 (± 按钮和输入框统一缩放)
- * @param obj 组件根对象
- * @param h   目标高度 (默认 40)
+ * @brief Set widget height (scales the +/- buttons and input box together)
+ * @param obj Widget root object
+ * @param h   Target height (default 40)
  */
 void lv_num_input_set_height(lv_obj_t * obj, lv_coord_t h);
 
 /**
- * @brief 读取组件当前数值
- * @param obj 组件根对象
- * @return 当前值 (无效对象返回 0)
+ * @brief Read the widget's current value
+ * @param obj Widget root object
+ * @return Current value (0 for an invalid object)
  */
 int lv_num_input_get_value(lv_obj_t * obj);
 

@@ -18,8 +18,8 @@ typedef struct RadioView {
 
 enum radio_page_id_t {
     PAGE_NONE = 0,
-    PAGE_BROWSE,      /* 1 — country + region list (tab: 电台) */
-    PAGE_FAVORITES,   /* 2 — favorites list (tab: 收藏) */
+    PAGE_BROWSE,      /* 1 — country + region list (tab: Radio) */
+    PAGE_FAVORITES,   /* 2 — favorites list (tab: Favorites) */
     PAGE_STATIONS,    /* 3 — station list for a region */
     PAGE_PLAYING,     /* 4 — now playing */
 };

@@ -7,7 +7,7 @@
  * with "AAC decoder encountered error 1 40" even with plus_enable set — the
  * same stream decodes cleanly through esp_aac_dec (aac_plus_enable=true), which
  * is proven by the streaming M4A path ("I2S synced: 44100 Hz").  Local playback
- * of 资讯早七点 (HE-AAC) was therefore silent while Round Table China (MP3) worked.
+ * of HE-AAC podcasts was therefore silent while MP3 podcasts (e.g. Round Table China) worked.
  *
  * This element is a drop-in replacement for esp_decoder on the AAC-ADTS code
  * path: it reads raw ADTS bytes from the upstream reader via audio_element_input,

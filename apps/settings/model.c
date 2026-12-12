@@ -20,12 +20,12 @@ static const char *TAG = "settings";
 _Static_assert(sizeof(WifiNetwork) == sizeof(hal_wifi_ap_t),
                "WifiNetwork and hal_wifi_ap_t must have identical layout");
 
-/* ── 预定义选项 ────────────────────────────────────────────────────────────── */
+/* ── Predefined options ────────────────────────────────────────────────────────────── */
 
 const char* settings_language_labels[] = {"简体中文", "English"};
 const char* settings_language_options = "简体中文\nEnglish";
 
-/* ── 生命周期 ──────────────────────────────────────────────────────────────── */
+/* ── Lifecycle ──────────────────────────────────────────────────────────────── */
 
 void settings_model_init(struct SettingsApp* app) {
     app->model = (SettingsModel*)malloc(sizeof(SettingsModel));
@@ -350,5 +350,5 @@ void settings_model_check_update(struct SettingsApp* app) {
     if (!app->model) return;
     app->model->update_checking = true;
     ESP_LOGI(TAG, "checking for update...");
-    // Mock: 1 秒后自动设为 false (在 view 层用 timer 模拟)
+    // Mock: set to false automatically after 1 second (simulated with a timer in the view layer)
 }

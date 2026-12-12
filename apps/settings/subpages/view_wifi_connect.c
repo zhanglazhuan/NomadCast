@@ -1,6 +1,6 @@
 /**
  * @file view_wifi_connect.c
- * @brief WiFi 连接页 — 密码输入 + 键盘, 回车触发 hal_wifi_connect
+ * @brief WiFi connect page — password input + keyboard, Enter triggers hal_wifi_connect
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +20,7 @@ static const char *TAG = "wifi_connect";
 extern SettingsApp g_settings_app;
 extern const lv_font_t *g_cjk_font;
 
-/* ── 上下文 ────────────────────────────────────────────────────────────────── */
+/* ── Context ────────────────────────────────────────────────────────────────── */
 
 typedef struct {
     char ssid[32];
@@ -39,7 +39,7 @@ static void ctx_cleanup(lv_event_t* e) {
     if (ctx) free(ctx);
 }
 
-/* ── 点击非输入区域 → 隐藏键盘 ──────────────────────────────────────────────── */
+/* ── Tap outside the input area → hide keyboard ──────────────────────────────────────────────── */
 
 static void hide_keyboard(ConnectCtx* ctx) {
     if (!ctx || !ctx->kb) return;
@@ -103,7 +103,7 @@ static void on_show_pwd_changed(lv_event_t* e) {
     lv_textarea_set_password_mode(ctx->pwd_ta, !show);
 }
 
-/* ── 键盘确认 / 连接按钮 ──────────────────────────────────────────────────── */
+/* ── Keyboard confirm / connect button ──────────────────────────────────────────────────── */
 
 static void do_connect(ConnectCtx* ctx) {
     const char* pwd = lv_textarea_get_text(ctx->pwd_ta);
@@ -112,7 +112,7 @@ static void do_connect(ConnectCtx* ctx) {
     if (!settings_model_connect(&g_settings_app, ctx->ssid, pwd,
                                 ctx->has_bssid ? ctx->bssid : NULL, ctx->channel)) return;
 
-    // 返回 WIFI 页面
+    // Return to the WIFI page
     page_navigator_navigate_pop(&g_settings_app.view->page_nav, &g_settings_app);
 }
 
@@ -131,16 +131,16 @@ static void on_ta_ready(lv_event_t* e) {
     if (ctx) do_connect(ctx);
 }
 
-/* ── 构建页面 ──────────────────────────────────────────────────────────────── */
+/* ── Build page ──────────────────────────────────────────────────────────────── */
 
 static lv_obj_t* build_wifi_connect_page(struct SettingsApp* app, void* user_data) {
     ConnectCtx* ctx = malloc(sizeof(ConnectCtx));
     if (!ctx) return NULL;
     memset(ctx, 0, sizeof(ConnectCtx));
 
-    /* 网络信息通过 user_data 传入 (page_navigator 会把它原样传给 builder);
-     * 现在是完整 WifiNetwork*, 拿到 SSID + BSSID + channel。
-     * nav_ctx 是废弃的共享槽位, navigate_to() 现在固定置为 NULL, 不能再读它。 */
+    /* The network info is passed in via user_data (page_navigator forwards it to the builder as-is);
+     * it is now a full WifiNetwork*, giving us SSID + BSSID + channel.
+     * nav_ctx is a deprecated shared slot; navigate_to() now always sets it to NULL, so it can no longer be read. */
     if (user_data) {
         const WifiNetwork* net = (const WifiNetwork*)user_data;
         strncpy(ctx->ssid, net->ssid, sizeof(ctx->ssid) - 1);
@@ -159,7 +159,7 @@ static lv_obj_t* build_wifi_connect_page(struct SettingsApp* app, void* user_dat
     lv_obj_set_style_pad_row(cont, 12, 0);
     lv_obj_set_scroll_dir(cont, LV_DIR_NONE);
 
-    /* 密码输入 */
+    /* Password input */
     lv_obj_t* lb = lv_label_create(cont);
     lv_label_set_text(lb, tr(STR_ENTER_PASSWORD));
     lv_obj_set_style_text_font(lb, g_cjk_font, 0);
@@ -180,7 +180,7 @@ static lv_obj_t* build_wifi_connect_page(struct SettingsApp* app, void* user_dat
     lv_obj_set_style_pad_all(cb, 0, 0);
     lv_obj_add_event_cb(cb, on_show_pwd_changed, LV_EVENT_VALUE_CHANGED, ctx);
 
-    /* 连接按钮 */
+    /* Connect button */
     lv_obj_t* btn = lv_button_create(cont);
     lv_obj_set_size(btn, LV_PCT(100), 40);
     lv_obj_set_style_bg_color(btn, lv_color_hex(0x4CAF50), 0);
@@ -190,7 +190,7 @@ static lv_obj_t* build_wifi_connect_page(struct SettingsApp* app, void* user_dat
     lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), 0);
     lv_obj_add_event_cb(btn, on_connect_clicked, LV_EVENT_CLICKED, ctx);
 
-    /* 键盘 (floating, 脱离 flex 布局避免溢出) */
+    /* Keyboard (floating, kept out of the flex layout to avoid overflow) */
     lv_obj_t* kb = lv_keyboard_create(page.screen);
     lv_obj_add_flag(kb, LV_OBJ_FLAG_FLOATING);
     lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);

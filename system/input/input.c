@@ -18,8 +18,14 @@
 static const char *TAG = "input";
 
 #define LONG_PRESS_MS        800
-/* 开机免疫期：开机后此时间内忽略短按息屏，吞掉长按开机松手时的误触 */
+/* Boot immunity window: during this time after boot, ignore the short-press
+ * screen toggle to swallow the stray press from releasing the long power press. */
 #define BOOT_SCREEN_TOGGLE_IMMUNITY_MS  10000
+/* Throttle interval for continuous volume-key repeat: BUTTON_LONG_PRESS_HOLD
+ * fires every 20ms, and passing it straight through would slam the volume to
+ * max instantly; rate-limit to roughly one step per 200ms. */
+#define VOL_HOLD_REPEAT_MS   200
+static int64_t s_last_vol_us = 0;
 
 typedef struct {
     SemaphoreHandle_t mutex;
@@ -40,16 +46,25 @@ static void btn_handler(void *handle, void *gpio_ptr)
     int gpio = (int)(intptr_t)gpio_ptr;
     button_event_t evt = iot_button_get_event(handle);
     input_event_t event;
+    bool is_vol = false;
 
     switch (gpio) {
     case NOMADCAST_PIN_KEY_VOL_DOWN:
-        if (evt == BUTTON_SINGLE_CLICK)      event = INPUT_EVENT_VOL_DOWN;
-        else if (evt == BUTTON_LONG_PRESS_START) event = INPUT_EVENT_PREV_TRACK;
+        if (evt == BUTTON_SINGLE_CLICK)      event = INPUT_EVENT_PREV_TRACK;
+        else if (evt == BUTTON_LONG_PRESS_START) { event = INPUT_EVENT_VOL_DOWN; is_vol = true; }
+        else if (evt == BUTTON_LONG_PRESS_HOLD) {
+            if (esp_timer_get_time() - s_last_vol_us < VOL_HOLD_REPEAT_MS * 1000) return;
+            event = INPUT_EVENT_VOL_DOWN; is_vol = true;
+        }
         else return;
         break;
     case NOMADCAST_PIN_KEY_VOL_UP:
-        if (evt == BUTTON_SINGLE_CLICK)      event = INPUT_EVENT_VOL_UP;
-        else if (evt == BUTTON_LONG_PRESS_START) event = INPUT_EVENT_NEXT_TRACK;
+        if (evt == BUTTON_SINGLE_CLICK)      event = INPUT_EVENT_NEXT_TRACK;
+        else if (evt == BUTTON_LONG_PRESS_START) { event = INPUT_EVENT_VOL_UP; is_vol = true; }
+        else if (evt == BUTTON_LONG_PRESS_HOLD) {
+            if (esp_timer_get_time() - s_last_vol_us < VOL_HOLD_REPEAT_MS * 1000) return;
+            event = INPUT_EVENT_VOL_UP; is_vol = true;
+        }
         else return;
         break;
     case NOMADCAST_PIN_KEY_STOP:
@@ -58,29 +73,31 @@ static void btn_handler(void *handle, void *gpio_ptr)
         break;
     case NOMADCAST_PIN_KEY_POWER:
         {
-            /* 开机连按/粘滞保护：开机时长按残留的高电平会被 iot_button 误判成
-             * 新的长按/短按。开机后必须等到第一次松手，才恢复正常按键逻辑。 */
+            /* Boot double-press / sticky-release protection: the residual high
+             * level left by the long power press at boot is misread by iot_button
+             * as a fresh long/short press. Wait for the first release after boot
+             * before resuming normal key handling. */
             static bool s_waiting_for_first_release = true;
             uint32_t uptime_ms = (uint32_t)(esp_timer_get_time() / 1000);
 
             if (uptime_ms < BOOT_SCREEN_TOGGLE_IMMUNITY_MS) {
                 if (s_waiting_for_first_release) {
-                    /* 免疫期 + 还没松过手：吞掉所有事件，直到检测到释放 */
+                    /* Immunity window and not yet released: swallow every event until a release is seen */
                     if (evt == BUTTON_PRESS_UP || evt == BUTTON_LONG_PRESS_UP) {
                         s_waiting_for_first_release = false;
                     }
                     return;
                 }
-                /* 已松过手，但免疫期内短按仍忽略（防松手误触息屏） */
+                /* Released, but short presses are still ignored within the immunity window (prevents the release from toggling the screen) */
                 if (evt == BUTTON_SINGLE_CLICK) {
                     return;
                 }
             } else {
-                /* 超过免疫期，解除锁定 */
+                /* Immunity window expired, clear the lock */
                 s_waiting_for_first_release = false;
             }
 
-            /* 正常电源键逻辑 */
+            /* Normal power-key handling */
             if (evt == BUTTON_LONG_PRESS_START) {
                 event = INPUT_EVENT_POWER_OFF;
             } else if (evt == BUTTON_SINGLE_CLICK) {
@@ -92,6 +109,8 @@ static void btn_handler(void *handle, void *gpio_ptr)
         break;
     default: return;
     }
+
+    if (is_vol) s_last_vol_us = esp_timer_get_time();
 
     if (xQueueSend(s_input_ctx.events, &event, 0) != pdTRUE) {
         __atomic_add_fetch(&s_input_ctx.dropped_events, 1, __ATOMIC_RELAXED);
@@ -144,6 +163,7 @@ static void create_button(int gpio, uint16_t long_press_ms)
     if (err != ESP_OK) { ESP_LOGE(TAG, "GPIO%d fail", gpio); return; }
     iot_button_register_cb(handle, BUTTON_SINGLE_CLICK,     NULL, btn_handler, (void *)(intptr_t)gpio);
     iot_button_register_cb(handle, BUTTON_LONG_PRESS_START, NULL, btn_handler, (void *)(intptr_t)gpio);
+    iot_button_register_cb(handle, BUTTON_LONG_PRESS_HOLD,  NULL, btn_handler, (void *)(intptr_t)gpio);
     ESP_LOGI(TAG, "Btn GPIO%d", gpio);
 }
 

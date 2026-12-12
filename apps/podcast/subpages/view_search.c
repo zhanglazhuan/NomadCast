@@ -47,7 +47,7 @@ static void on_history_clicked(lv_event_t *e) {
     if (query) do_search(query);
 }
 
-/* ── 键盘显隐:点非键盘区域收起、点搜索栏弹出 ─────────────────────────── */
+/* ── Keyboard show/hide: tap outside to dismiss, tap the search bar to pop up ── */
 
 static bool pt_in_area(const lv_point_t *pt, const lv_area_t *a) {
     return pt->x >= a->x1 && pt->x <= a->x2 && pt->y >= a->y1 && pt->y <= a->y2;
@@ -77,7 +77,7 @@ static void indev_press_filter(lv_event_t *e) {
 
     bool kb_visible = !lv_obj_has_flag(ctx->kb, LV_OBJ_FLAG_HIDDEN);
 
-    /* 点搜索栏 → 弹出键盘 */
+    /* Tap search bar → pop up keyboard */
     lv_area_t ta_area;
     lv_obj_get_coords(ctx->textarea, &ta_area);
     if (pt_in_area(&pt, &ta_area)) {
@@ -85,25 +85,25 @@ static void indev_press_filter(lv_event_t *e) {
         return;
     }
 
-    if (!kb_visible) return;   /* 键盘已收起,无事可做 */
+    if (!kb_visible) return;   /* keyboard already dismissed, nothing to do */
 
-    /* 点键盘区域 → 交给键盘自身处理 (左下角是 中/EN,不是收起键) */
+    /* Tap keyboard area → let the keyboard handle it (bottom-left is 中/EN, not the dismiss key) */
     lv_area_t kb_area;
     lv_obj_get_coords(ctx->kb, &kb_area);
     if (pt_in_area(&pt, &kb_area)) return;
 
-    /* 点候选栏 (可见时) → 交给 IME 处理,不收起 */
+    /* Tap candidate bar (when visible) → let the IME handle it, don't dismiss */
     if (ctx->cand && !lv_obj_has_flag(ctx->cand, LV_OBJ_FLAG_HIDDEN)) {
         lv_area_t cand_area;
         lv_obj_get_coords(ctx->cand, &cand_area);
         if (pt_in_area(&pt, &cand_area)) return;
     }
 
-    /* 其他区域 → 收起键盘 */
+    /* Anywhere else → dismiss keyboard */
     hide_keyboard(ctx);
 }
 
-/* ── 清空历史 ─────────────────────────────────────────────────────────── */
+/* ── Clear history ────────────────────────────────────────────────────── */
 
 static void on_clear_history(lv_event_t *e) {
     SearchPageCtx *ctx = lv_event_get_user_data(e);
@@ -114,24 +114,27 @@ static void on_clear_history(lv_event_t *e) {
 
 static void ctx_cleanup_cb(lv_event_t *e) {
     SearchPageCtx *ctx = lv_event_get_user_data(e);
-    /* 摘除 indev 过滤,避免 use-after-free (按回调函数指针匹配) */
+    /* Detach the indev filter to avoid use-after-free (matched by callback function pointer) */
     lv_indev_t *indev = lv_indev_active();
     if (indev) lv_indev_remove_event_cb_with_user_data(indev, indev_press_filter, NULL);
     g_active_search_ctx = NULL;
     if (ctx) free(ctx);
 }
 
-/* ── 键盘中英切换 (左下角 中/EN 键) ──────────────────────────────────────────
- * 把默认小写键盘左下角的“收起键盘”键换成“中/EN”:
- *   中 (默认) = 显示拼音候选、可输入中文;EN = 隐藏候选、纯英文。
- * lv_keyboard_set_map 是全局覆盖且大小写切换也沿用它,所以自定义图会一直生效;
- * 键改名后 lv_ime_pinyin 不再把它当 K9 切换键,默认处理器也不再当“收起”键。 */
+/* ── Keyboard Chinese/English toggle (bottom-left 中/EN key) ─────────────────
+ * Replace the default lowercase keyboard's bottom-left "dismiss keyboard" key
+ * with "中/EN":
+ *   中 (default) = show pinyin candidates, type Chinese; EN = hide candidates, English only.
+ * lv_keyboard_set_map is a global override that case toggling also reuses, so
+ * the custom map stays in effect; after the rename lv_ime_pinyin no longer
+ * treats it as the K9 toggle key, and the default handler no longer treats it
+ * as the "dismiss" key. */
 #define KB_LANG_BTN "中/EN"
 #define KB_POP(w)   (LV_BUTTONMATRIX_CTRL_POPOVER | (w))
 
-static bool s_kb_en_mode = false;   /* false=中文(候选开), true=英文(候选关) */
+static bool s_kb_en_mode = false;   /* false=Chinese (candidates on), true=English (candidates off) */
 
-/* 复制自 LVGL 默认小写键盘图,仅左下角 LV_SYMBOL_KEYBOARD → 中/EN */
+/* Copied from LVGL's default lowercase keyboard map, with only the bottom-left LV_SYMBOL_KEYBOARD → 中/EN */
 static const char *const s_kb_map_lc[] = {
     "1#", "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", LV_SYMBOL_BACKSPACE, "\n",
     "ABC", "a", "s", "d", "f", "g", "h", "j", "k", "l", LV_SYMBOL_NEW_LINE, "\n",
@@ -145,8 +148,9 @@ static const lv_buttonmatrix_ctrl_t s_kb_ctrl_lc[] = {
     LV_KEYBOARD_CTRL_BUTTON_FLAGS | 4, LV_BUTTONMATRIX_CTRL_CHECKED | 2, 6, LV_BUTTONMATRIX_CTRL_CHECKED | 2, LV_KEYBOARD_CTRL_BUTTON_FLAGS | 2
 };
 
-/* 接管键盘按键:中/EN 键切换模式;其余交默认处理;英文模式压制候选栏。
- * (替换掉默认 lv_keyboard_def_event_cb,顺序变为 ime cb → 本回调) */
+/* Take over keyboard keys: the 中/EN key toggles mode; everything else goes to
+ * the default handler; English mode suppresses the candidate bar.
+ * (Replaces the default lv_keyboard_def_event_cb, so order becomes ime cb → this callback) */
 static void on_kb_lang(lv_event_t *e) {
     lv_obj_t *kb  = lv_event_get_current_target(e);
     lv_obj_t *ime = lv_event_get_user_data(e);
@@ -158,12 +162,12 @@ static void on_kb_lang(lv_event_t *e) {
         s_kb_en_mode = !s_kb_en_mode;
         lv_obj_t *cand = lv_ime_pinyin_get_cand_panel(ime);
         if (cand && s_kb_en_mode) lv_obj_add_flag(cand, LV_OBJ_FLAG_HIDDEN);
-        return;   /* 不落到默认处理 → 不会把 "中/EN" 输入到文本框 */
+        return;   /* don't fall through to default handling → "中/EN" never types into the textarea */
     }
 
-    lv_keyboard_def_event_cb(e);   /* 默认键盘行为:输入/退格/大小写切换/OK 等 */
+    lv_keyboard_def_event_cb(e);   /* default keyboard behavior: input/backspace/case toggle/OK etc. */
 
-    if (s_kb_en_mode) {            /* 英文模式:即便 IME 弹了候选也立即隐藏 */
+    if (s_kb_en_mode) {            /* English mode: hide candidates immediately even if the IME popped them */
         lv_obj_t *cand = lv_ime_pinyin_get_cand_panel(ime);
         if (cand) lv_obj_add_flag(cand, LV_OBJ_FLAG_HIDDEN);
     }
@@ -228,7 +232,7 @@ static lv_obj_t *build_search_page(struct PodcastApp *app, void *user_data) {
         lv_obj_add_event_cb(btn, on_history_clicked, LV_EVENT_CLICKED, (void *)item);
     }
 
-    /* 底部「清空历史」按钮 */
+    /* Bottom "clear history" button */
     lv_obj_t *clear_btn = lv_button_create(page.container);
     lv_obj_set_size(clear_btn, LV_PCT(100), 40);
     lv_obj_set_style_bg_color(clear_btn, lv_color_hex(0xF5F5F5), 0);
@@ -242,42 +246,44 @@ static lv_obj_t *build_search_page(struct PodcastApp *app, void *user_data) {
     lv_obj_set_style_text_color(clear_label, lv_color_hex(0x999999), 0);
     lv_obj_set_style_text_font(clear_label, g_cjk_font, 0);
 
-    /* Keyboard (floating, 脱离 flex 布局避免溢出) */
+    /* Keyboard (floating, detached from the flex layout to avoid overflow) */
     lv_obj_t *kb = lv_keyboard_create(page.screen);
     lv_obj_add_flag(kb, LV_OBJ_FLAG_FLOATING);
     lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_set_style_pad_all(kb, 0, 0);
 
-    /* 拼音输入法:打字母拼音 → 候选栏浮在键盘上方显示汉字,点选上屏。
-     * 候选字用 CJK 字体渲染 (英文搜索不选候选、直接空格/回车即可)。 */
+    /* Pinyin IME: type letter pinyin → the candidate bar floats above the
+     * keyboard showing Han characters, tap to commit. Candidates render with
+     * the CJK font (English search skips candidates — space/enter is enough). */
     lv_obj_t *ime = lv_ime_pinyin_create(page.screen);
     if (g_cjk_font) lv_obj_set_style_text_font(ime, g_cjk_font, 0);
     lv_ime_pinyin_set_keyboard(ime, kb);
-    lv_ime_pinyin_set_dict(ime, (lv_pinyin_dict_t *)g_pinyin_zh_cn_dict);   /* 简体优先 */
+    lv_ime_pinyin_set_dict(ime, (lv_pinyin_dict_t *)g_pinyin_zh_cn_dict);   /* Simplified Chinese preferred */
 
     lv_keyboard_set_textarea(kb, ta);
 
-    /* 候选栏默认只有屏高 5% 且随父布局排布 → 放大到 40px 并浮在键盘正上方,
-     * 保证敲拼音时清晰可见 (get_cand_panel 必须在 set_keyboard 之后调用)。 */
+    /* The candidate bar defaults to 5% of screen height and follows the parent
+     * layout → enlarge to 40px and float directly above the keyboard so it stays
+     * readable while typing pinyin (get_cand_panel must be called after set_keyboard). */
     lv_obj_t *cand = lv_ime_pinyin_get_cand_panel(ime);
     lv_obj_add_flag(cand, LV_OBJ_FLAG_FLOATING);
     lv_obj_set_size(cand, LV_PCT(100), 40);
     lv_obj_align_to(cand, kb, LV_ALIGN_OUT_TOP_MID, 0, 0);
 
-    /* 左下角键改成"中/EN"并接管键盘回调 (在 set_keyboard 之后,让本回调排在 ime 之后) */
+    /* Change the bottom-left key to "中/EN" and take over the keyboard callback (after set_keyboard, so this callback runs after ime) */
     lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_LOWER, s_kb_map_lc, s_kb_ctrl_lc);
     lv_obj_remove_event_cb(kb, lv_keyboard_def_event_cb);
     lv_obj_add_event_cb(kb, on_kb_lang, LV_EVENT_VALUE_CHANGED, ime);
-    s_kb_en_mode = false;   /* 每次进页面默认中文 */
+    s_kb_en_mode = false;   /* default to Chinese on each page entry */
 
     ctx->kb   = kb;
     ctx->ime  = ime;
     ctx->cand = cand;
 
-    /* 进入页面键盘即显示 → 光标直接激活 (无需 default group) */
+    /* Keyboard shows immediately on page entry → activate the cursor directly (no default group needed) */
     lv_obj_add_state(ta, LV_STATE_FOCUSED);
 
-    /* indev 级触摸过滤:点搜索栏弹出键盘、点非键盘区域收起 */
+    /* indev-level touch filter: tap the search bar to pop up the keyboard, tap outside to dismiss */
     g_active_search_ctx = ctx;
     lv_indev_t *indev = lv_indev_active();
     if (indev) lv_indev_add_event_cb(indev, indev_press_filter, LV_EVENT_PRESSED, NULL);

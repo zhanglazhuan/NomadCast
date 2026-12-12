@@ -1,6 +1,6 @@
 /**
  * @file view_storage.c
- * @brief Storage 设置页 — 用量进度条 + 清理按钮 (暂不开放)
+ * @brief Storage settings page — usage progress bar + clean button (not yet available)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,7 +80,7 @@ static void build_usb_controls(lv_obj_t *screen, lv_obj_t *cont)
     refresh_usb(ctx->timer);
 }
 
-/* ── 清理按钮回调 ──────────────────────────────────────────────────────────── */
+/* ── Clean button callback ──────────────────────────────────────────────────────────── */
 
 static void on_clean_clicked(lv_event_t* e) {
     (void)e;
@@ -88,7 +88,7 @@ static void on_clean_clicked(lv_event_t* e) {
     page_navigator_navigate_to(&g_settings_app.view->page_nav, &g_settings_app, SETTINGS_PAGE_STORAGE, NULL);
 }
 
-/* ── 构建 Storage 页面 ──────────────────────────────────────────────────────── */
+/* ── Build the Storage page ──────────────────────────────────────────────────────── */
 
 static lv_obj_t* build_storage_page(struct SettingsApp* app, void* user_data) {
     (void)user_data;
@@ -114,13 +114,13 @@ static lv_obj_t* build_storage_page(struct SettingsApp* app, void* user_data) {
         return page.screen;
     }
 
-    /* ── 标题 ── */
+    /* ── Title ── */
     lv_obj_t* lb_title = lv_label_create(cont);
     lv_label_set_text(lb_title, tr(STR_STORAGE_USAGE));
     lv_obj_set_style_text_font(lb_title, g_cjk_font, 0);
     lv_obj_set_style_text_color(lb_title, lv_color_hex(0x333333), 0);
 
-    /* ── 进度条 ── */
+    /* ── Progress bar ── */
     lv_obj_t* bar = lv_bar_create(cont);
     lv_obj_set_size(bar, LV_PCT(100), 16);
     lv_bar_set_range(bar, 0, total);
@@ -134,14 +134,14 @@ static lv_obj_t* build_storage_page(struct SettingsApp* app, void* user_data) {
     else if (used > total / 2) bar_color = lv_color_hex(0xFF9800);
     lv_obj_set_style_bg_color(bar, bar_color, LV_PART_INDICATOR);
 
-    /* ── 数值 (整数 MB — LVGL printf 不支持 %f) ── */
+    /* ── Value (integer MB — LVGL printf doesn't support %f) ── */
     lv_obj_t* lb_info = lv_label_create(cont);
     lv_label_set_text_fmt(lb_info, "%d MB / %d MB  (%d%%)",
                           used, total, total > 0 ? used * 100 / total : 0);
     lv_obj_set_style_text_font(lb_info, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(lb_info, lv_color_hex(0x888888), 0);
 
-    /* ── 清理按钮 (暂不开放) ── */
+    /* ── Clean button (not yet available) ── */
     lv_obj_t* btn = lv_button_create(cont);
     lv_obj_set_size(btn, LV_PCT(100), 40);
     lv_obj_set_style_bg_color(btn, lv_color_hex(0xF44336), 0);

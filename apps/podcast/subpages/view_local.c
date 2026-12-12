@@ -1,12 +1,12 @@
 #include "../podcast_store.h"
 /**
  * @file view_local.c
- * @brief 本地页 — controller 检查 SD 卡 + 已下载内容，按状态展示
+ * @brief Local page — controller checks SD card + downloaded content, shown by state
  *
- * 流程: view → controller → hal (SD 卡) + model (已下载计数)
- *       SD 缺失 → 提示 "No SD card inserted, no local content."
- *       无内容   → 提示 "No audio downloaded yet. Please go to Network to download."
- *       有内容   → 分类 Tab + 专辑卡片
+ * Flow: view → controller → hal (SD card) + model (downloaded count)
+ *       SD missing → hint "No SD card inserted, no local content."
+ *       No content → hint "No audio downloaded yet. Please go to Network to download."
+ *       Has content → category Tab + album cards
  */
 #include <stdio.h>
 #include "../ui_identity.h"
@@ -51,7 +51,7 @@ static void on_search_bar_clicked(lv_event_t* e) {
     PAGE_NAVIGATE_TO((&g_podcast_app), PAGE_LOCAL, PAGE_SEARCH, NULL);
 }
 
-/* ── 点击处理 ────────────────────────────────────────────────────────── */
+/* ── Click handling ───────────────────────────────────────────────────── */
 
 static void on_card_clicked(lv_event_t* e) {
     lv_obj_t* card = lv_event_get_current_target_obj(e);
@@ -74,7 +74,7 @@ static void on_card_clicked(lv_event_t* e) {
     PAGE_NAVIGATE_TO((&g_podcast_app), PAGE_LOCAL, PAGE_CHANNEL, id_ptr);
 }
 
-/* ── 左滑删除 ────────────────────────────────────────────────────────── */
+/* ── Swipe-left to delete ─────────────────────────────────────────────── */
 
 static lv_bottom_sheet_t *s_delete_sheet = NULL;
 static podcast_key_t s_delete_channel_id = PODCAST_KEY_NONE;
@@ -154,13 +154,13 @@ static void on_card_swipe(lv_event_t *e)
     if (ch) show_delete_sheet(ch);
 }
 
-/* ---- "Network" 链接点击 ---- */
+/* ---- "Network" link click ---- */
 static void on_network_link_clicked(lv_event_t* e) {
     (void)e;
     PAGE_NAVIGATE_TO((&g_podcast_app), PAGE_LOCAL, PAGE_NETWORK, NULL);
 }
 
-/* ---- 提示页 (SD 缺失 / 无内容) ---- */
+/* ---- Hint page (SD missing / no content) ---- */
 static void build_hint(lv_obj_t* parent, const char* msg, bool show_network_link) {
     /* Explicit pixel size: avoid lv_text_get_size_attributes + CJK font hang.
      * Height fits up to ~3 wrapped lines so the full hint isn't clipped. */
@@ -168,9 +168,11 @@ static void build_hint(lv_obj_t* parent, const char* msg, bool show_network_link
     lv_label_set_text(label, msg);
     lv_obj_set_style_text_color(label, lv_color_hex(0x666666), 0);
     lv_obj_set_style_text_font(label, g_cjk_font, 0);
-    /* FLOATING 让 label 脱离 page.container 的 flex 布局，否则 lv_obj_align 的
-     * 居中会被 flex 默认 cross-align(靠左)覆盖。满宽(百分比宽度不触发 CJK
-     * 文本测量)避免"未插入 SD 卡，无本地内容。"这类长提示被 200px 断成两行。 */
+    /* FLOATING detaches the label from page.container's flex layout; otherwise
+     * lv_obj_align's centering is overridden by flex's default cross-align
+     * (left). Full width (percentage width doesn't trigger CJK text
+     * measurement) keeps long hints like "未插入 SD 卡，无本地内容。" from
+     * wrapping into two lines at 200px. */
     lv_obj_add_flag(label, LV_OBJ_FLAG_FLOATING);
     lv_obj_set_size(label, LV_PCT(100), 60);
     lv_obj_set_style_pad_hor(label, 10, 0);   /* keep the hint off the screen edges */
@@ -215,7 +217,11 @@ static void refresh_list(LocalPageCtx *ctx, int category, int restore_y) {
     ctx->total_rows = total;
     lv_obj_clean(ctx->content);
     lv_obj_set_flex_flow(ctx->content, LV_FLEX_FLOW_COLUMN);
+    /* Match the network page's list style: top/left padding + background color (see view_network.c refresh_list) */
+    lv_obj_set_style_pad_top(ctx->content, CARD_PAD, 0);
+    lv_obj_set_style_pad_left(ctx->content, 8, 0);
     lv_obj_set_style_pad_row(ctx->content, CARD_PAD, 0);
+    lv_obj_set_style_bg_color(ctx->content, lv_color_hex(0xF5F5F5), 0);
     PodcastModel *model = g_podcast_app.model;
     free(model->local_channels); model->local_channels = rows; model->local_channel_count = count;
     /* Only show the "< 1/1 >" pager when the local library actually spans
@@ -268,13 +274,13 @@ static void on_download_complete_event(app_event_t event, const void *data) {
     }
 }
 
-/* ---- 页面构建 ---- */
+/* ---- Page build ---- */
 static void on_local_page_delete(lv_event_t *e) {
     lv_obj_t *screen = lv_event_get_target(e);
     if (s_local_screen == screen) {
         s_local_screen = NULL;
         if (s_podcast_local_ctx) {
-            /* 页面销毁前把列表滚动位置 + 选中分类写回 model,返回时据此恢复。 */
+            /* Write the list scroll position + selected category back to the model before page teardown, so returning restores them. */
             PodcastModel *m = g_podcast_app.model;
             if (m && s_podcast_local_ctx->content && lv_obj_is_valid(s_podcast_local_ctx->content)) {
                 m->local_scroll_y  = lv_obj_get_scroll_y(s_podcast_local_ctx->content);
@@ -293,7 +299,7 @@ static lv_obj_t* build_local_page(struct PodcastApp* app, void* user_data) {
      * right after lv_page_create the container hasn't been laid out yet, so
      * get_height() returns 0 → the old `get_height() - TAB_BAR_HEIGHT` collapsed
      * the container to ~0px and the entire content area (tabs/cards/hint) was
-     * invisible ("完全空白"). This page has no header, so only subtract the
+     * invisible ("completely blank"). This page has no header, so only subtract the
      * status-bar spacer and the bottom tab bar. */
     int container_h = lv_display_get_vertical_resolution(lv_display_get_default())
                       - LV_STATUS_BAR_HEIGHT - TAB_BAR_HEIGHT;
@@ -305,7 +311,7 @@ static lv_obj_t* build_local_page(struct PodcastApp* app, void* user_data) {
     }
     s_podcast_local_ctx = NULL;   /* set below only in content mode */
 
-    /* controller 检查并写入 model, view 从 model 读取 */
+    /* controller checks and writes into the model; the view reads from the model */
     podcast_controller_check_local_content(app);
 
     if (!podcast_model_is_local_sd_mounted(app)) {

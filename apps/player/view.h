@@ -18,8 +18,8 @@ typedef struct PlayerView {
 
 enum player_page_id_t {
     PAGE_NONE = 0,
-    PAGE_FILES,   /* 1 — SD 文件浏览器（根 + 子目录复用此页，就地重建） */
-    PAGE_PLAYER,  /* 2 — 播放页（now-playing） */
+    PAGE_FILES,   /* 1 — SD file browser (root + subdirectory reuse this page, rebuilt in place) */
+    PAGE_PLAYER,  /* 2 — player page (now-playing) */
 };
 
 void player_view_init(struct PlayerApp* app);

@@ -27,7 +27,7 @@
 #include <string.h>
 
 #include "aac_adts_decoder.h"
-#include "aac_decoder.h"
+#include "stream_decoder.h"
 #include "app_event.h"
 #include "audio_common.h"
 #include "audio_element.h"
@@ -97,6 +97,7 @@ esp_err_t get_i2s_pins(int port, board_i2s_pin_t *cfg) {
 typedef struct {
     audio_pipeline_handle_t pipeline;
     audio_element_handle_t m4a_source;
+    audio_element_handle_t reader;  /* fatfs/http reader — cancelled first on teardown */
     audio_element_handle_t i2s;
     audio_element_handle_t softvol;
     audio_event_iface_handle_t events;
@@ -197,7 +198,7 @@ static audio_element_handle_t swvol_create(void) {
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
- * Decoder — esp_decoder auto-detect MP3/AAC/M4A/TS
+ * Decoder — esp_decoder (MP3 only)
  * ══════════════════════════════════════════════════════════════════════════ */
 
 static audio_element_handle_t create_decoder(void) {
@@ -205,19 +206,16 @@ static audio_element_handle_t create_decoder(void) {
     cfg.task_core = 1;
     cfg.stack_in_ext = true;
     cfg.plus_enable = true;
-    /* HE-AAC (SBR/PS) decode runs the codec inline on this element's task. The
-     * esp_decoder default stack (3 KB, ESP_DECODER_TASK_STACK_SIZE) is sized for
-     * LC AAC; the SBR QMF filterbanks + PS processing overflow it (there is no
-     * stack canary: CONFIG_STACK_CHECK_NONE), corrupting the adjacent PSRAM and
-     * later aborting on heap checks → the "download → play local → black screen
-     * reboot". The standalone aac_decoder element uses 5 KB; give the wrapper a
-     * comfortable margin (stack is in PSRAM, so no internal-DRAM cost). */
     cfg.task_stack = 8 * 1024;
+    /* MP3 only.  AAC/M4A/TS are deliberately NOT listed here: ADF's precompiled
+     * PVMP4 aac_decoder (and the M4A/TS decoders built on it) crashes the device
+     * with a StoreProhibited panic (NULL write in the SBR synthesis filterbank)
+     * on HE-AAC/SBR content.  Those formats are routed through the safe
+     * esp_audio_codec framework instead — local ADTS via aac_adts_decoder, local
+     * MP4/M4A via m4a_stream (esp_aac_dec), and HTTP AAC/TS via stream_decoder.
+     * Helix MP3 (Round Table China etc.) decodes fine here and stays on this path. */
     audio_decoder_t decoder_list[] = {
         DEFAULT_ESP_MP3_DECODER_CONFIG(),
-        DEFAULT_ESP_AAC_DECODER_CONFIG(),
-        DEFAULT_ESP_M4A_DECODER_CONFIG(),
-        DEFAULT_ESP_TS_DECODER_CONFIG(),
     };
     return esp_decoder_init(&cfg, decoder_list, sizeof(decoder_list) / sizeof(decoder_list[0]));
 }
@@ -280,6 +278,7 @@ typedef enum {
     LOCAL_CODEC_MP3,
 } local_codec_t;
 static local_codec_t sniff_local_codec(const char *path);
+static bool path_has_ext(const char *path, const char *ext);
 
 /* Convert user URI → esp_audio-compatible form */
 static void to_esp_uri(const char *in, char *out, int out_sz) {
@@ -300,13 +299,26 @@ static bool pipeline_build(void) {
         return false;
     }
 
-    /* M4A combines HTTPS, extraction and AAC decode in one PCM source. */
+    /* M4A/MP4 combines demux (esp_extractor) + AAC decode (esp_aac_dec) into one
+     * PCM source.  This covers BOTH network .m4a/.mp4 URLs and local .m4a/.mp4/
+     * .m4b files: the extractor decodes HE-AAC (SBR) cleanly, unlike ADF's
+     * precompiled PVMP4 aac_decoder which crashes on it. */
+    const bool is_http = strncmp(s_audio_player_ctx.esp_uri, "http", 4) == 0;
     const bool streaming_m4a = m4a_stream_is_url(s_audio_player_ctx.esp_uri);
-    if (streaming_m4a) {
+    const bool local_mp4 = !is_http &&
+                           (sniff_local_codec(s_audio_player_ctx.uri) == LOCAL_CODEC_MP4 ||
+                            path_has_ext(s_audio_player_ctx.uri, ".m4a") ||
+                            path_has_ext(s_audio_player_ctx.uri, ".mp4") ||
+                            path_has_ext(s_audio_player_ctx.uri, ".m4b"));
+    const bool use_m4a = streaming_m4a || local_mp4;
+    if (use_m4a) {
         s_audio_player_ctx.m4a_source = m4a_stream_create(s_audio_player_ctx.resume_sec);
         if (!s_audio_player_ctx.m4a_source)
             goto fail;
-        if (audio_element_set_uri(s_audio_player_ctx.m4a_source, s_audio_player_ctx.esp_uri) != ESP_OK ||
+        /* Local files need the raw filesystem path (fopen); network URLs the
+         * esp_uri (http://…).  Never pass file:// to the file source. */
+        const char *m4a_uri = streaming_m4a ? s_audio_player_ctx.esp_uri : s_audio_player_ctx.uri;
+        if (audio_element_set_uri(s_audio_player_ctx.m4a_source, m4a_uri) != ESP_OK ||
             audio_pipeline_register(s_audio_player_ctx.pipeline, s_audio_player_ctx.m4a_source, "decoder") !=
                 ESP_OK) {
             audio_element_deinit(s_audio_player_ctx.m4a_source);
@@ -353,17 +365,27 @@ static bool pipeline_build(void) {
         }
         audio_element_set_uri(reader, s_audio_player_ctx.esp_uri);
         audio_pipeline_register(s_audio_player_ctx.pipeline, reader, "reader");
+        s_audio_player_ctx.reader = reader;
 
-        /* ── Decoder (auto-detect format) ── */
+        /* ── Decoder ── */
         /* Local AAC-ADTS (the remuxed .aac) is routed through the esp_aac_dec
          * element: ADF's precompiled aac_decoder cannot decode HE-AAC (SBR) ADTS
          * and fails with "AAC decoder encountered error 1 40", while esp_aac_dec —
          * the codec the streaming M4A path already uses — decodes it with
-         * aac_plus_enable=true.  Round Table China (MP3) and other formats keep
-         * going through esp_decoder. */
-        const bool local_adts = strncmp(s_audio_player_ctx.esp_uri, "http", 4) != 0 &&
+         * aac_plus_enable=true.
+         *
+         * HTTP radio (MP3 / direct AAC / HLS TS->AAC) goes through the sniffing
+         * stream_decoder element, which routes AAC away from ADF's precompiled
+         * PVMP4 aac_decoder.  That decoder crashes the device with a
+         * StoreProhibited panic (NULL write in the SBR synthesis filterbank) on
+         * HE-AAC radio streams; stream_decoder decodes the same stream through
+         * esp_aac_dec (aac_plus_enable=true) instead.  Local MP3 keeps using
+         * esp_decoder (helix MP3 works — e.g. Round Table China); local MP4/M4A
+         * was routed to the m4a_stream element above, never reaching here. */
+        const bool local_adts = !is_http &&
                                 sniff_local_codec(s_audio_player_ctx.uri) == LOCAL_CODEC_ADTS;
-        audio_element_handle_t decoder = local_adts ? aac_adts_decoder_init() : create_decoder();
+        audio_element_handle_t decoder =
+            is_http ? stream_decoder_init() : (local_adts ? aac_adts_decoder_init() : create_decoder());
         if (!decoder) {
             ESP_LOGE(TAG, "decoder init failed");
             goto fail;
@@ -398,8 +420,8 @@ static bool pipeline_build(void) {
     /* ── Link: reader → decoder → softvol → i2s ── */
     const char *normal_tags[] = {"reader", "decoder", "softvol", "i2s"};
     const char *m4a_tags[] = {"decoder", "softvol", "i2s"};
-    if (audio_pipeline_link(s_audio_player_ctx.pipeline, streaming_m4a ? m4a_tags : normal_tags,
-                            streaming_m4a ? 3 : 4) != ESP_OK) {
+    if (audio_pipeline_link(s_audio_player_ctx.pipeline, use_m4a ? m4a_tags : normal_tags,
+                            use_m4a ? 3 : 4) != ESP_OK) {
         ESP_LOGE(TAG, "pipeline link failed");
         goto fail;
     }
@@ -431,6 +453,7 @@ fail:
         s_audio_player_ctx.pipeline = NULL;
     }
     s_audio_player_ctx.m4a_source = NULL;
+    s_audio_player_ctx.reader = NULL;
     s_audio_player_ctx.i2s = NULL;
     s_audio_player_ctx.softvol = NULL;
     return false;
@@ -440,6 +463,17 @@ static void pipeline_teardown(void) {
     if (s_audio_player_ctx.pipeline) {
         if (s_audio_player_ctx.m4a_source)
             m4a_stream_cancel(s_audio_player_ctx.m4a_source);
+        /* A live radio stream that stalls blocks the reader task in
+         * esp_http_client_read()->select() for up to timeout_ms.  The vendor
+         * ring-buffer-abort patch only rescues rb_read/rb_write blocks, so this
+         * is the one case that still needed force-delete (which leaks TLS/socket
+         * and panics the next pipeline).  Flag the reader so it exits
+         * cooperatively once its in-flight read unblocks.  Only the http reader
+         * supports this — the fatfs reader shares the `reader` slot but must not
+         * be cast. */
+        if (s_audio_player_ctx.reader &&
+            strncmp(s_audio_player_ctx.esp_uri, "http", 4) == 0)
+            http_stream_cancel(s_audio_player_ctx.reader);
         audio_pipeline_stop(s_audio_player_ctx.pipeline);
         if (s_audio_player_ctx.m4a_source) {
             /* The worker alone closes HTTP/extractor/AAC. Never free its
@@ -448,6 +482,13 @@ static void pipeline_teardown(void) {
             audio_element_wait_for_stop_ms(s_audio_player_ctx.m4a_source, portMAX_DELAY);
             audio_pipeline_wait_for_stop_with_ticks(s_audio_player_ctx.pipeline, portMAX_DELAY);
             audio_pipeline_terminate_with_ticks(s_audio_player_ctx.pipeline, portMAX_DELAY);
+        } else if (s_audio_player_ctx.reader &&
+                   strncmp(s_audio_player_ctx.esp_uri, "http", 4) == 0) {
+            /* The http reader was cancelled above; its select() unblocks within
+             * timeout_ms (10s) and the element task then exits cooperatively.
+             * Wait past that bound so it never reaches the vendor force-delete
+             * backstop (which leaks TLS/socket and panics the next pipeline). */
+            audio_pipeline_wait_for_stop_with_ticks(s_audio_player_ctx.pipeline, pdMS_TO_TICKS(15000));
         } else {
             audio_pipeline_wait_for_stop_with_ticks(s_audio_player_ctx.pipeline, pdMS_TO_TICKS(2000));
         }
@@ -463,6 +504,7 @@ static void pipeline_teardown(void) {
         s_audio_player_ctx.pipeline = NULL;
     }
     s_audio_player_ctx.m4a_source = NULL;
+    s_audio_player_ctx.reader = NULL;
     s_audio_player_ctx.i2s = NULL;
     s_audio_player_ctx.softvol = NULL;
     s_audio_player_ctx.playing = false;
@@ -706,7 +748,7 @@ static local_codec_t sniff_local_codec(const char *path) {
 /* Align `*byte_pos` forward to the start of the next ADTS frame in `path`.
  * The reader's saved byte_pos is a block boundary — i.e. mid-frame — and the
  * precompiled AAC decoder does NOT resync to an arbitrary offset: fed mid-frame
- * data it stalls (reads ahead while producing 0 PCM, the "卡住" state).  ADTS
+ * data it stalls (reads ahead while producing 0 PCM, the "stuck" state).  ADTS
  * frames are self-describing (12-bit 0xFFF sync + 13-bit frame_length), so scan
  * forward for a sync word whose following frame also starts with a sync — that
  * confirms a true frame boundary.  The next frame is within one frame length
@@ -774,22 +816,42 @@ static void apply_local_byte_seek(void) {
      * under that name).  Sniff on EVERY local open (even a fresh offset-0 play)
      * so the ADTS header diagnostic (LC vs HE-AAC core rate) is always logged. */
     local_codec_t codec = sniff_local_codec(s_audio_player_ctx.uri);
+
+    /* MP4 containers (M4A/MP4/M4B) are decoded + demuxed by the m4a_stream
+     * element, whose esp_extractor already sought to resume_sec during build —
+     * there is no reader/decoder here to byte-seek.  Normalize the (possibly
+     * legacy) byte offset and leave resume_sec untouched: the extractor honoured
+     * it, and capture_position() keeps tracking the true time from I2S. */
+    if (codec == LOCAL_CODEC_MP4 || path_has_ext(s_audio_player_ctx.uri, ".m4a") ||
+        path_has_ext(s_audio_player_ctx.uri, ".mp4") || path_has_ext(s_audio_player_ctx.uri, ".m4b")) {
+        s_audio_player_ctx.resume_byte = 0;
+        return;
+    }
+
     if (s_audio_player_ctx.resume_byte <= 0)
         return;
 
-    /* MP4 containers (M4A/MP4/M4B): ADF's precompiled AAC decoder is a
-     * positional stream parser — frame boundaries come from the moov sample
-     * table and the data is consumed sequentially, so it cannot resync to an
-     * arbitrary compressed byte offset.  Seeking the reader mid-atom/mid-frame
-     * makes it error and stall: the reader reads ahead while no PCM is ever
-     * produced.  The codec lib exposes no seek API, so byte-offset resume is
-     * unsupported for these files — play from the start instead. */
-    if (codec == LOCAL_CODEC_MP4 || path_has_ext(s_audio_player_ctx.uri, ".m4a") ||
-        path_has_ext(s_audio_player_ctx.uri, ".mp4") || path_has_ext(s_audio_player_ctx.uri, ".m4b")) {
-        ESP_LOGI(TAG, "resume: %s is MP4 (byte-seek unsupported), play from 0", s_audio_player_ctx.uri);
-        s_audio_player_ctx.resume_byte = 0;
-        s_audio_player_ctx.resume_sec = 0;
-        return;
+    /* Guard against a stale history offset pointing past the current file — a
+     * truncated/corrupt download (e.g. counterfeit SD zero-fill) can shrink a
+     * file after its resume offset was saved.  Seeking the reader past EOF makes
+     * the decoder read ahead with 0 PCM and stall, presenting like the radio
+     * "stuck" → play → black-screen crash.  Replay from the start instead. */
+    {
+        FILE *f = fopen(s_audio_player_ctx.uri, "rb");
+        if (f) {
+            if (fseek(f, 0, SEEK_END) == 0) {
+                long sz = ftell(f);
+                if (sz > 0 && s_audio_player_ctx.resume_byte >= sz) {
+                    ESP_LOGW(TAG, "resume: byte %lld past EOF (%ld), play from 0",
+                             (long long)s_audio_player_ctx.resume_byte, sz);
+                    s_audio_player_ctx.resume_byte = 0;
+                    s_audio_player_ctx.resume_sec = 0;
+                }
+            }
+            fclose(f);
+        }
+        if (s_audio_player_ctx.resume_byte <= 0)
+            return;
     }
 
     /* ADTS (.aac): the saved byte offset is a block boundary, not a frame
@@ -978,21 +1040,24 @@ bool audio_player_seek_to_sec(int target_sec, int duration_hint) {
         local_codec_t codec = sniff_local_codec(s_audio_player_ctx.uri);
         if (codec == LOCAL_CODEC_MP4 || path_has_ext(s_audio_player_ctx.uri, ".m4a") ||
             path_has_ext(s_audio_player_ctx.uri, ".mp4") || path_has_ext(s_audio_player_ctx.uri, ".m4b")) {
-            ESP_LOGW(TAG, "seek: %s is MP4 — byte seek unsupported", s_audio_player_ctx.uri);
-            return false;
-        }
-
-        int64_t byte = -1;
-        if (codec == LOCAL_CODEC_ADTS && seek_index_resolve(s_audio_player_ctx.uri, target_sec, &byte)) {
-            ESP_LOGI(TAG, "seek: index %ds → byte %lld", target_sec, (long long)byte);
-        } else if (seek_linear_estimate(s_audio_player_ctx.uri, target_sec, dur, &byte)) {
-            ESP_LOGI(TAG, "seek: linear %ds → byte %lld", target_sec, (long long)byte);
+            /* MP4/M4A is routed through the m4a_stream element, which seeks by
+             * time via esp_extractor_seek during the rebuild — no byte offset. */
+            s_audio_player_ctx.resume_byte = 0;
+            s_audio_player_ctx.resume_sec = target_sec;
+            ESP_LOGI(TAG, "seek: MP4 %ds (extractor time seek)", target_sec);
         } else {
-            ESP_LOGW(TAG, "seek: cannot resolve %ds (no index, dur=%d)", target_sec, dur);
-            return false;
+            int64_t byte = -1;
+            if (codec == LOCAL_CODEC_ADTS && seek_index_resolve(s_audio_player_ctx.uri, target_sec, &byte)) {
+                ESP_LOGI(TAG, "seek: index %ds → byte %lld", target_sec, (long long)byte);
+            } else if (seek_linear_estimate(s_audio_player_ctx.uri, target_sec, dur, &byte)) {
+                ESP_LOGI(TAG, "seek: linear %ds → byte %lld", target_sec, (long long)byte);
+            } else {
+                ESP_LOGW(TAG, "seek: cannot resolve %ds (no index, dur=%d)", target_sec, dur);
+                return false;
+            }
+            s_audio_player_ctx.resume_byte = byte;
+            s_audio_player_ctx.resume_sec = target_sec;
         }
-        s_audio_player_ctx.resume_byte = byte;
-        s_audio_player_ctx.resume_sec = target_sec;
     } else {
         /* Network stream: seek by server-side time — rebuild the URI with a
          * `start=N` query param (the proxy/transcoder starts from that second). */
@@ -1185,7 +1250,7 @@ bool audio_player_play(const char *url) {
     s_audio_player_ctx.last_time_sec = s_audio_player_ctx.resume_sec;
     s_audio_player_ctx.playing = true;
 
-    /* Record the new file immediately so it appears in "最近播放" even before
+    /* Record the new file immediately so it appears in "Recently Played" even before
      * any stop/pause, and so a resumed file moves back to the top of the list.
      * For a fresh play resume_byte is 0 (list shows 0:00); stop/pause/switch
      * later overwrite it with the real position. */

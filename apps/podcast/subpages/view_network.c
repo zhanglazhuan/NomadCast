@@ -1,11 +1,11 @@
 /**
  * @file view_network.c
- * @brief 网络页 — 异步加载网络内容，Loading 动画 → 内容/异常/离线
+ * @brief Network page — async network loading, Loading animation → content/error/offline
  *
- * 流程: 打开页面 → Loading 动效 → 定时器轮询 model
- *       → 数据就绪: 展示内容
- *       → 超时: 展示异常 + 重试按钮
- *       → 离线: 展示离线提示 + 本地链接
+ * Flow: open page → Loading animation → timer polls the model
+ *       → data ready: show content
+ *       → timeout: show error + retry button
+ *       → offline: show offline hint + local link
  */
 #include <stdio.h>
 #include "../ui_identity.h"
@@ -29,12 +29,12 @@
 extern PodcastApp g_podcast_app;
 extern const lv_image_dsc_t ic_forward_media;
 
-/* 加载超时 (ms), 方便后续修改 */
+/* Fetch timeout (ms), easy to adjust later */
 #define NETWORK_FETCH_TIMEOUT_MS 30000
-/* Loading 动画刷新间隔 (ms) */
+/* Loading animation refresh interval (ms) */
 #define LOADING_ANIM_INTERVAL_MS 400
 
-#define CAT_ALL  (-1)   /* dropdown index for "全部" */
+#define CAT_ALL  (-1)   /* dropdown index for "All" */
 
 typedef struct {
     lv_obj_t* dropdown;
@@ -43,32 +43,32 @@ typedef struct {
     lv_timer_t* build_timer; /* chunked card-build timer (owned by this ctx) */
 } NetworkPageCtx;
 
-/* ── 页面状态 ─────────────────────────────────────────────────────────── */
+/* ── Page state ────────────────────────────────────────────────────────── */
 typedef enum {
-    NP_STATE_LOADING,   // Loading 动效中
-    NP_STATE_ONLINE,    // 内容就绪
-    NP_STATE_OFFLINE,   // 无网络
-    NP_STATE_ERROR,     // 后端异常
+    NP_STATE_LOADING,   // Loading animation running
+    NP_STATE_ONLINE,    // content ready
+    NP_STATE_OFFLINE,   // no network
+    NP_STATE_ERROR,     // backend error
 } NetworkPageState;
 
 typedef struct {
     NetworkPageState state;
-    lv_obj_t*        container;       // 父容器
-    lv_obj_t*        loading_label;   // "Loading." 文本
-    lv_timer_t*      anim_timer;      // 加载动画定时器
-    lv_timer_t*      timeout_timer;   // 超时定时器
-    lv_timer_t*      poll_timer;      // 轮询 model 定时器
-    NetworkPageCtx*  ctx;             // 在线内容上下文
-    bool              content_built;  // 是否已构建内容
-    int               dot_count;      // 加载动画点号计数
-    int               dot_dir;        // 加载动画方向
+    lv_obj_t*        container;       // parent container
+    lv_obj_t*        loading_label;   // "Loading." text
+    lv_timer_t*      anim_timer;      // loading-animation timer
+    lv_timer_t*      timeout_timer;   // timeout timer
+    lv_timer_t*      poll_timer;      // model-polling timer
+    NetworkPageCtx*  ctx;             // online-content context
+    bool              content_built;  // whether content has been built
+    int               dot_count;      // loading-animation dot count
+    int               dot_dir;        // loading-animation direction
 } NetworkPage;
 
 /* Active network page — the artwork-ready event refreshes it in place. */
 static NetworkPage *s_active_net_page = NULL;
 static bool         s_net_evt_registered = false;
 
-/* 前向声明 — timer 回调中引用 */
+/* Forward declarations — referenced in timer callbacks */
 static void stop_all_timers(NetworkPage* np);
 static void cancel_build_timer(NetworkPageCtx* ctx);
 static lv_obj_t* build_loading(lv_obj_t* parent);
@@ -106,7 +106,7 @@ static void build_wifi_offline(lv_obj_t* parent, NetworkPage* np) {
     lv_label_set_text(label, tr(STR_NO_NETWORK));
     lv_obj_set_style_text_color(label, lv_color_hex(0x666666), 0);
     lv_obj_set_style_text_font(label, g_cjk_font, 0);
-    /* FLOATING 脱离 page.container 的 flex，让 lv_obj_align 的居中生效 */
+    /* FLOATING detaches it from page.container's flex so lv_obj_align centering works */
     lv_obj_add_flag(label, LV_OBJ_FLAG_FLOATING);
     lv_obj_set_size(label, LV_PCT(100), LV_SIZE_CONTENT);
     lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
@@ -135,7 +135,8 @@ static void on_page_delete(lv_event_t* e) {
     if (!np) return;
     stop_all_timers(np);
     if (np->ctx) {
-        /* 页面销毁前把列表滚动位置 + 选中分类写回 model,返回时据此恢复。 */
+        /* Write the list scroll position + selected category back to the model
+         * before page teardown, so returning restores them. */
         PodcastModel *m = g_podcast_app.model;
         if (m && np->ctx->content && lv_obj_is_valid(np->ctx->content)) {
             m->network_scroll_y  = lv_obj_get_scroll_y(np->ctx->content);
@@ -150,14 +151,14 @@ static void on_page_delete(lv_event_t* e) {
     printf("[INF] Network page timers stopped\n"); fflush(stdout);
 }
 
-/* 页面级异步回调: 模拟后端延迟返回 */
+/* Page-level async callback: simulates a delayed backend response */
 static void stop_all_timers(NetworkPage* np) {
     if (np->anim_timer)    { lv_timer_del(np->anim_timer);    np->anim_timer = NULL; }
     if (np->timeout_timer) { lv_timer_del(np->timeout_timer); np->timeout_timer = NULL; }
     if (np->poll_timer)    { lv_timer_del(np->poll_timer);    np->poll_timer = NULL; }
 }
 
-/* ── 加载动画: 点号从 1→3→1 循环 ─────────────────────────────────────── */
+/* ── Loading animation: dots cycle 1→3→1 ──────────────────────────────── */
 
 static void loading_anim_cb(lv_timer_t* timer) {
     NetworkPage* np = lv_timer_get_user_data(timer);
@@ -172,7 +173,7 @@ static void loading_anim_cb(lv_timer_t* timer) {
     lv_label_set_text(np->loading_label, buf);
 }
 
-/* ── 超时 / 轮询 检查 ─────────────────────────────────────────────────── */
+/* ── Timeout / poll checks ────────────────────────────────────────────── */
 
 static void fetch_timeout_cb(lv_timer_t* timer) {
     NetworkPage* np = lv_timer_get_user_data(timer);
@@ -189,7 +190,7 @@ static void fetch_timeout_cb(lv_timer_t* timer) {
     np->content_built = true;
 }
 
-/* 轮询检查 model 状态 + WiFi 重连检测 */
+/* Poll the model state + detect WiFi reconnection */
 static void poll_ready_cb(lv_timer_t* timer) {
     NetworkPage* np = lv_timer_get_user_data(timer);
     if (!np || np->content_built) {
@@ -204,7 +205,7 @@ static void poll_ready_cb(lv_timer_t* timer) {
         stop_all_timers(np);
         np->state = NP_STATE_ONLINE;
 
-        /* 数据就绪 → 构建内容 */
+        /* Data ready → build content */
         lv_obj_clean(np->container);
         NetworkPageCtx* ctx = malloc(sizeof(NetworkPageCtx));
         memset(ctx, 0, sizeof(NetworkPageCtx));
@@ -245,7 +246,7 @@ static void poll_ready_cb(lv_timer_t* timer) {
     }
 }
 
-/* ── Loading 视图 ─────────────────────────────────────────────────────── */
+/* ── Loading view ─────────────────────────────────────────────────────── */
 
 static lv_obj_t* build_loading(lv_obj_t* parent) {
     lv_obj_t* label = lv_label_create(parent);
@@ -298,7 +299,7 @@ static void build_card_chunk_cb(lv_timer_t *timer) {
         if (bc->restore_y > 0) {
             lv_obj_update_layout(bc->row);
             lv_obj_scroll_to_y(bc->row, bc->restore_y, LV_ANIM_OFF);
-            /* 滚到位后恢复可见(构建分片期间用 opa 隐藏,见 refresh_list) */
+            /* Restore visibility once scrolled into place (hidden via opa during chunked build; see refresh_list) */
             lv_obj_set_style_opa(bc->row, LV_OPA_COVER, 0);
         }
         if (bc->ctx) bc->ctx->build_timer = NULL;
@@ -367,9 +368,11 @@ static void refresh_list(NetworkPageCtx* ctx, int cat, int restore_y) {
 
     if (total == 0) { free(albums); return; }
 
-    /* 恢复滚动时,构建分片期间用 opa 隐藏列表,避免"从头闪一下再跳"的过渡。
-     * 不能用 LV_OBJ_FLAG_HIDDEN:带该 flag 的对象会被跳过布局(lv_obj_pos.c),
-     * 使 lv_obj_scroll_to_y 的可滚范围被算成 0。opa 不影响布局。 */
+    /* When restoring scroll, hide the list via opa during the chunked build to
+     * avoid a "flash at the top then jump" transition. LV_OBJ_FLAG_HIDDEN won't
+     * work: objects with that flag are skipped by layout (lv_obj_pos.c), so the
+     * scrollable range of lv_obj_scroll_to_y is computed as 0. opa doesn't
+     * affect layout. */
     lv_obj_set_style_opa(page, restore_y > 0 ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
 
     card_build_ctx_t *bc = (card_build_ctx_t *)calloc(1, sizeof(card_build_ctx_t));
@@ -465,7 +468,7 @@ static void build_online_content(NetworkPageCtx* ctx, lv_obj_t* parent) {
     lv_obj_set_size(ctx->content, LV_PCT(100), LV_PCT(100));
     lv_obj_set_flex_grow(ctx->content, 1);
 
-    /* 恢复上次的分类与滚动位置(会话内保留) */
+    /* Restore the last category and scroll position (kept within the session) */
     PodcastModel *m = g_podcast_app.model;
     int tab_index = m ? m->network_tab_index : 0;
     if (tab_index < 0 || tab_index > CHANNEL_CATEGORY_COUNT) tab_index = 0;
@@ -474,7 +477,7 @@ static void build_online_content(NetworkPageCtx* ctx, lv_obj_t* parent) {
     refresh_list(ctx, ctx->active_cat, m ? m->network_scroll_y : 0);
 }
 
-/* ── 搜索 / 本地链接 ───────────────────────────────────────────────────── */
+/* ── Search / local link ───────────────────────────────────────────────── */
 
 static void on_forward_clicked(lv_event_t* e) {
     NetworkPage* np = (NetworkPage*)lv_event_get_user_data(e);
@@ -493,7 +496,7 @@ static void on_forward_clicked(lv_event_t* e) {
     refresh_list(ctx, cat, 0);
 }
 
-/* ── 点击处理 ────────────────────────────────────────────────────────── */
+/* ── Click handling ───────────────────────────────────────────────────── */
 
 static void on_card_clicked(lv_event_t* e) {
     lv_obj_t* card = lv_event_get_current_target_obj(e);
@@ -538,7 +541,7 @@ static void create_forward_fab(lv_obj_t* screen, NetworkPage* np) {
     lv_obj_set_style_img_recolor_opa(img, LV_OPA_COVER, 0);
 }
 
-/* ── 异常页: 错误信息 + 重试按钮 ──────────────────────────────────────── */
+/* ── Error page: error message + retry button ─────────────────────────── */
 
 static void on_retry_clicked(lv_event_t* e) {
     NetworkPage* np = lv_event_get_user_data(e);
@@ -602,7 +605,7 @@ static void build_error(lv_obj_t* parent, const char* msg, NetworkPage* np) {
     lv_obj_set_style_text_font(retry_label, g_cjk_font, 0);
 }
 
-/* ── 页面构建 ─────────────────────────────────────────────────────────── */
+/* ── Page build ───────────────────────────────────────────────────────── */
 
 static lv_obj_t* build_network_page(struct PodcastApp* app, void* user_data) {
     (void)user_data;
@@ -615,7 +618,7 @@ static lv_obj_t* build_network_page(struct PodcastApp* app, void* user_data) {
                       - TAB_BAR_HEIGHT;
     lv_obj_set_height(page.container, container_h);
 
-    /* 分配页面上下文 (生命周期同页面) */
+    /* Allocate page context (lifetime matches the page) */
     NetworkPage* np = malloc(sizeof(NetworkPage));
     memset(np, 0, sizeof(NetworkPage));
     np->container = page.container;
@@ -664,11 +667,11 @@ static lv_obj_t* build_network_page(struct PodcastApp* app, void* user_data) {
         }
     }
 
-    /* 前进按钮 + 底栏 (所有状态均显示) */
+    /* Forward button + bottom bar (shown in all states) */
     create_forward_fab(page.screen, np);
     podcast_view_create_bottom_tab_bar(page.screen, TAB_NETWORK);
 
-    /* 页面销毁时清理定时器，防止切换 tab 崩溃 */
+    /* Clean up timers on page teardown to avoid a crash when switching tabs */
     lv_obj_add_event_cb(page.screen, on_page_delete, LV_EVENT_DELETE, np);
 
     return page.screen;

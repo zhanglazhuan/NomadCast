@@ -1,6 +1,6 @@
 /**
  * @file view_ota_status.c
- * @brief OTA 状态页 — 展示固件升级进度条
+ * @brief OTA status page — shows the firmware upgrade progress bar
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +28,7 @@ static void on_page_delete(lv_event_t *e) {
 static void poll_cb(lv_timer_t *t) {
     (void)t;
     int pct = ota_get_progress();
-    if (pct == -2) {                       /* OTA worker 报告失败 */
+    if (pct == -2) {                       /* OTA worker reported failure */
         if (s_label) lv_label_set_text(s_label, tr(STR_UPDATE_FAILED));
         lv_timer_del(t);
         s_timer = NULL;

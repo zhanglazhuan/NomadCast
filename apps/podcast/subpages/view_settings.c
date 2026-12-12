@@ -1,6 +1,6 @@
 /**
  * @file view_settings.c
- * @brief 设置页 — 国家 (下拉) + 下载音质 (下拉),平铺标签无卡片
+ * @brief Settings page — country (dropdown) + download quality (dropdown), flat labels with no card
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +17,7 @@
 
 extern PodcastApp g_podcast_app;
 
-// ---- 设置项标签 (平铺, 无卡片, 减小上下间距) ----
+// ---- Setting-item label (flat, no card, tighter vertical spacing) ----
 static void add_setting_label(lv_obj_t* parent, const char* text) {
     lv_obj_t* l = lv_label_create(parent);
     lv_label_set_text(l, text);
@@ -56,7 +56,7 @@ static lv_obj_t* build_settings_page(struct PodcastApp* app, void* user_data) {
 
     int quality = podcast_model_get_download_quality(app);
 
-    // ---- 国家/地区 (Apple Podcasts region) ----
+    // ---- Country/region (Apple Podcasts region) ----
     char cc[8];
     flash_get_str("podcast", "country", cc, sizeof(cc), "cn");
     int country_idx = country_index_of(cc);
@@ -75,7 +75,7 @@ static lv_obj_t* build_settings_page(struct PodcastApp* app, void* user_data) {
     lv_obj_t* ccd_list = lv_dropdown_get_list(ccd);
     lv_obj_set_style_text_font(ccd_list, g_cjk_font, 0);
 
-    // ---- 下载音质 (下拉) ----
+    // ---- Download quality (dropdown) ----
     add_setting_label(cont, tr(STR_DOWNLOAD_QUALITY));
     lv_obj_t* qd = lv_dropdown_create(cont);
     lv_obj_set_width(qd, LV_PCT(100));

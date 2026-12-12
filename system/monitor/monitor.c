@@ -1,6 +1,6 @@
 /**
  * @file monitor.c
- * @brief 运行时性能监控 — 定期打印堆(内部 DRAM + PSRAM)指标,持续超阈时记告警日志
+ * @brief Runtime performance monitor — periodically prints heap (internal DRAM + PSRAM) metrics and logs an alert once a threshold stays exceeded.
  */
 #include <stdio.h>
 #include <string.h>
@@ -14,7 +14,7 @@
 
 static const char *TAG = "monitor";
 
-/* 超阈持续检测状态 */
+/* Over-threshold persistence detection state */
 typedef struct {
     int64_t over_start_us;
     bool alerted;
@@ -22,7 +22,7 @@ typedef struct {
 
 static monitor_ctx_t s_monitor_ctx;
 
-/* 检测是否超阈,超阈持续 MONITOR_ALERT_DURATION_SEC 才记一次告警 */
+/* Log one alert only after the condition stays over threshold for MONITOR_ALERT_DURATION_SEC. */
 static void monitor_check_alert(int drm_pct, int ps_pct, size_t drm_free)
 {
     bool over = (drm_pct >= MONITOR_DRAM_USED_PCT_THRESHOLD) ||
@@ -48,7 +48,7 @@ static void monitor_check_alert(int drm_pct, int ps_pct, size_t drm_free)
 
 void monitor_report(void)
 {
-    /* 堆:内部 DRAM(稀缺,~333KB) + PSRAM(富余,8MB) */
+    /* Heap: internal DRAM (scarce, ~333KB) + PSRAM (plentiful, 8MB) */
     size_t drm_total   = heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     size_t drm_free    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     size_t drm_min     = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -69,7 +69,7 @@ void monitor_report(void)
              (unsigned)ps_min, (unsigned)ps_largest);
 
 #if CONFIG_FREERTOS_USE_TRACE_FACILITY && CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS
-    /* 任务栈高水位(vTaskList 格式:name/state/prio/stack-free(words)/task#) */
+    /* Task stack high-water mark (vTaskList format: name/state/prio/stack-free(words)/task#) */
     static char taskbuf[1024];
     vTaskList(taskbuf);
     ESP_LOGI(TAG, "Task list (stack-free in words):\n%s", taskbuf);

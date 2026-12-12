@@ -60,7 +60,7 @@ static void add_changelog_lines(lv_obj_t *parent, const char *changelog, int max
                 lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
                 lv_obj_set_width(lbl, LV_PCT(100));
                 lv_obj_set_style_text_color(lbl, lv_color_hex(0x888888), 0);
-                lv_obj_set_style_text_font(lbl, g_cjk_font, 0);   /* changelog 可能含中文 */
+                lv_obj_set_style_text_font(lbl, g_cjk_font, 0);   /* changelog may contain Chinese */
                 shown++;
             }
             line = p + 1;
@@ -72,7 +72,7 @@ static void add_changelog_lines(lv_obj_t *parent, const char *changelog, int max
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
         lv_obj_set_width(lbl, LV_PCT(100));
         lv_obj_set_style_text_color(lbl, lv_color_hex(0x888888), 0);
-        lv_obj_set_style_text_font(lbl, g_cjk_font, 0);   /* changelog 可能含中文 */
+        lv_obj_set_style_text_font(lbl, g_cjk_font, 0);   /* changelog may contain Chinese */
     }
 }
 
@@ -176,19 +176,19 @@ static void on_ota_checked(ota_check_result_t result,
         lv_obj_clean(s_cards_container);
 
         lv_obj_t *card = lv_obj_create(s_cards_container);
-        lv_obj_set_size(card, LV_PCT(100), LV_SIZE_CONTENT);       /* 改为内容自适应高度，紧凑显示，避免留白和截断按钮 */
+        lv_obj_set_size(card, LV_PCT(100), LV_SIZE_CONTENT);       /* use content-adaptive height, compact display, to avoid whitespace and truncated buttons */
         lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF), 0);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(card, 1, 0);                 /* 灰色边框 — 标记"新版本"区域 */
+        lv_obj_set_style_border_width(card, 1, 0);                 /* gray border — marks the "new version" area */
         lv_obj_set_style_border_color(card, lv_color_hex(0xCCCCCC), 0);
         lv_obj_set_style_radius(card, 8, 0);
         lv_obj_set_style_pad_all(card, 12, 0);
-        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);           /* 上下排:信息在上,按钮在底 */
+        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);           /* column layout: info on top, button at the bottom */
         lv_obj_set_style_pad_row(card, 10, 0);
-        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);           /* 不要竖向滚动 */
+        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);           /* no vertical scrolling */
         lv_obj_set_scrollbar_mode(card, LV_SCROLLBAR_MODE_OFF);
 
-        /* 信息区:版本名 + 上线日期 + changelog(最多3条) */
+        /* Info section: version name + release date + changelog (up to 3 entries) */
         lv_obj_t *info = lv_obj_create(card);
         lv_obj_set_width(info, LV_PCT(100));
         lv_obj_set_height(info, LV_SIZE_CONTENT);
@@ -200,10 +200,10 @@ static void on_ota_checked(ota_check_result_t result,
         lv_obj_clear_flag(info, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_scrollbar_mode(info, LV_SCROLLBAR_MODE_OFF);
 
-        /* 标题直接用版本名 */
+        /* Title is just the version name */
         lv_obj_t *title = lv_label_create(info);
         lv_label_set_text(title, new_version ? new_version : "");
-        lv_obj_set_style_text_font(title, g_cjk_font, 0);   /* 版本名可能含中文 */
+        lv_obj_set_style_text_font(title, g_cjk_font, 0);   /* version name may contain Chinese */
         lv_obj_set_style_text_color(title, lv_color_hex(0x333333), 0);
 
         if (release_date && release_date[0]) {
@@ -213,10 +213,10 @@ static void on_ota_checked(ota_check_result_t result,
             lv_obj_set_style_text_font(date, g_cjk_font, 0);
         }
 
-        /* 最多显示3条，单行截断不跨行 */
+        /* show at most 3 entries, single-line truncated, no wrapping */
         add_changelog_lines(info, changelog, 3);
 
-        /* 底部:OTA Now 按钮 (整行宽) */
+        /* Bottom: OTA Now button (full row width) */
         lv_obj_t *install = lv_button_create(card);
         lv_obj_set_size(install, LV_PCT(100), 40);
         lv_obj_set_style_bg_color(install, lv_color_hex(0x4CAF50), 0);

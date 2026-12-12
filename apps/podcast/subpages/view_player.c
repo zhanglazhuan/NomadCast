@@ -1,7 +1,7 @@
 #include "../playback_store.h"
 /**
  * @file view_player.c
- * @brief 播放页 — 封面 + 进度条 + 控制按钮 + 定时关机弹窗
+ * @brief Player page — cover + progress bar + control buttons + sleep-timer popup
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,7 +37,7 @@ static void player_set_title(lv_obj_t *label, const char *tname) {
 
     if (tsz.x > title_w) {
         lv_obj_align(label, LV_ALIGN_LEFT_MID, 0, 0);
-        int32_t scroll_end = title_w - tsz.x;        /* 负值：向左滚动 */
+        int32_t scroll_end = title_w - tsz.x;        /* negative: scroll left */
         uint32_t dur = (uint32_t)(-scroll_end) * 12; /* ~12 ms/px */
         if (dur < 800) dur = 800;
         lv_anim_t a;
@@ -222,13 +222,15 @@ static void on_play_pause(lv_event_t* e) {
     }
 }
 /* ── Prev / Next ────────────────────────────────────────────────────────── */
-/* 上一首/下一首在播放队列里导航（队列由「选中后播放」/「播放整张专辑」建立）。
- * 先推进/回退 queue_index，再用 build_player_page 的 episode 流程重建播放页
- * 并开始播放新曲目。文件级标志把「返回按钮是否显示」带过重建，保证从频道推入
- * 的播放页保留返回按钮、从底部 Tab 进入的播放页保持无返回按钮。 */
+/* Prev/next navigate the playback queue (built by "play selection" / "play
+ * album"). Advance/rewind queue_index first, then rebuild the player page via
+ * build_player_page's episode flow and start the new track. A file-level flag
+ * carries "whether to show the back button" across the rebuild, so a player
+ * pushed from a channel keeps its back button while one entered from the bottom
+ * tab stays without it. */
 
-static bool s_player_from_channel  = false;  /* 当前播放页的返回按钮状态 */
-static bool s_track_switch_pending = false;  /* 下一次 build 是上/下一首切换 */
+static bool s_player_from_channel  = false;  /* current player page's back-button state */
+static bool s_track_switch_pending = false;  /* next build is a prev/next track switch */
 
 static void player_switch_to(struct PodcastApp *app, podcast_key_t eid) {
     player_open_arg_t *arg = malloc(sizeof(*arg));
@@ -242,25 +244,25 @@ static void player_switch_to(struct PodcastApp *app, podcast_key_t eid) {
 static void on_prev(lv_event_t* e) {
     (void)e;
     podcast_key_t eid = podcast_model_queue_prev(&g_podcast_app);
-    if (!podcast_key_valid(eid)) return;   /* 已在队列头 */
+    if (!podcast_key_valid(eid)) return;   /* already at queue head */
     player_switch_to(&g_podcast_app, eid);
 }
 
 static void on_next(lv_event_t* e) {
     (void)e;
     podcast_key_t eid = podcast_model_queue_next(&g_podcast_app);
-    if (!podcast_key_valid(eid)) return;   /* 已在队列尾 */
+    if (!podcast_key_valid(eid)) return;   /* already at queue tail */
     player_switch_to(&g_podcast_app, eid);
 }
-/* ── 播放列表弹窗上下文 ──────────────────────────────────────────────────── */
+/* ── Playlist popup context ─────────────────────────────────────────────── */
 
 typedef struct {
-    lv_obj_t* overlay;         // bottom sheet overlay (用于关闭)
-    lv_obj_t* sel_label;       // 底部操作栏选中计数
-    lv_obj_t** track_cbs;     // checkbox 对象数组
-    bool*     track_checked;  // 选中状态数组
-    int       episode_count;    // 队列长度
-    lv_obj_t* action_bar;     // 底部操作栏, 无选中时隐藏
+    lv_obj_t* overlay;         // bottom sheet overlay (used to close)
+    lv_obj_t* sel_label;       // bottom action bar selected count
+    lv_obj_t** track_cbs;     // checkbox object array
+    bool*     track_checked;  // checked-state array
+    int       episode_count;    // queue length
+    lv_obj_t* action_bar;     // bottom action bar, hidden when nothing selected
 } PlaylistCtx;
 
 static void playlist_set_all_checked(PlaylistCtx* ctx, bool val) {
@@ -283,7 +285,7 @@ static void playlist_update_sel_label(PlaylistCtx* ctx) {
         lv_label_set_text_fmt(ctx->sel_label, "%d", n);
     }
 
-    /* 操作栏显隐: 无选中时隐藏 */
+    /* Action-bar visibility: hidden when nothing is selected */
     if (ctx->action_bar) {
         if (n > 0) {
             lv_obj_clear_flag(ctx->action_bar, LV_OBJ_FLAG_HIDDEN);
@@ -293,7 +295,7 @@ static void playlist_update_sel_label(PlaylistCtx* ctx) {
     }
 }
 
-/* ── 全选开关 ── */
+/* ── Select-all switch ── */
 static void playlist_on_select_all(lv_event_t* e) {
     PlaylistCtx* ctx = lv_event_get_user_data(e);
     lv_obj_t* sw = lv_event_get_current_target_obj(e);
@@ -301,7 +303,7 @@ static void playlist_on_select_all(lv_event_t* e) {
     playlist_update_sel_label(ctx);
 }
 
-/* ── 单个 checkbox 变更 ── */
+/* ── Single checkbox change ── */
 static void playlist_on_checkbox_changed(lv_event_t* e) {
     lv_obj_t* cb = lv_event_get_current_target_obj(e);
     int idx = (int)(uintptr_t)lv_obj_get_user_data(cb);
@@ -312,14 +314,14 @@ static void playlist_on_checkbox_changed(lv_event_t* e) {
 
 static void on_playlist(lv_event_t* e);
 
-/* ── 移除选中 ── */
+/* ── Remove selected ── */
 static void playlist_on_remove(lv_event_t* e) {
     PlaylistCtx* ctx = lv_event_get_user_data(e);
     podcast_key_t* old_q = g_podcast_app.model->queue;
     int  old_n = g_podcast_app.model->queue_count;
     int  old_idx = g_podcast_app.model->queue_index;
 
-    // 统计保留数量
+    // count how many to keep
     int keep_n = 0;
     for (int i = 0; i < old_n; i++) {
         if (!ctx->track_checked[i]) keep_n++;
@@ -337,20 +339,20 @@ static void playlist_on_remove(lv_event_t* e) {
                 wi++;
             }
         }
-        // 更新 queue_index: 如果当前播放项被移除，停留在下一个
+        // update queue_index: if the now-playing item was removed, stay on the next one
         if (ctx->track_checked[old_idx]) new_qi = (new_qi < keep_n) ? new_qi : (keep_n > 0 ? keep_n - 1 : 0);
         bool saved=podcast_model_set_queue_at(&g_podcast_app,new_q,keep_n,new_qi);
         free(new_q);
         if(!saved)return;
     }
 
-    // 关闭弹窗并重新打开刷新内容
+    // close the popup, then reopen to refresh the content
     lv_obj_delete(ctx->overlay);
-    // 重新弹出
+    // reopen
     on_playlist(NULL);
 }
 
-/* ── 删除上下文回调 ── */
+/* ── Delete-context callback ── */
 static void playlist_ctx_cleanup(lv_event_t* e) {
     PlaylistCtx* ctx = lv_event_get_user_data(e);
     if (!ctx) return;
@@ -359,7 +361,7 @@ static void playlist_ctx_cleanup(lv_event_t* e) {
     free(ctx);
 }
 
-/* ── 格式化时长 ── */
+/* ── Format duration ── */
 static void playlist_fmt_time(int sec, char* buf, int sz) {
     snprintf(buf, sz, "%d:%02d", sec / 60, sec % 60);
 }
@@ -370,14 +372,14 @@ static void on_playlist(lv_event_t* e) {
     int q_count = g_podcast_app.model->queue_count;
     lv_bottom_sheet_t* bs = lv_bottom_sheet_create(NULL);
     lv_obj_t* content = lv_bottom_sheet_get_content(bs);
-    lv_obj_set_flex_grow(content, 1);                     // 填满 sheet 剩余高度
+    lv_obj_set_flex_grow(content, 1);                     // fill the sheet's remaining height
     lv_obj_set_flex_flow(content, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(content, 0, 0);
     lv_obj_set_style_pad_all(content, 0, 0);
     lv_obj_set_scroll_dir(content, LV_DIR_NONE);
     lv_obj_set_scrollbar_mode(content, LV_SCROLLBAR_MODE_OFF);
 
-    /* ── 分配上下文 ── */
+    /* ── Allocate context ── */
     PlaylistCtx* ctx = malloc(sizeof(PlaylistCtx));
     memset(ctx, 0, sizeof(PlaylistCtx));
     ctx->overlay = bs->overlay;
@@ -388,7 +390,7 @@ static void on_playlist(lv_event_t* e) {
     memset(ctx->track_cbs, 0, sizeof(lv_obj_t*) * q_count);
     lv_obj_add_event_cb(bs->overlay, playlist_ctx_cleanup, LV_EVENT_DELETE, ctx);
 
-    /* ── 列表头: 全选 switch | ALL | Title | Time ── */
+    /* ── List header: select-all switch | ALL | Title | Time ── */
     lv_obj_t* lh = lv_obj_create(content);
     lv_obj_set_size(lh, LV_PCT(100), 28);
     lv_obj_set_style_border_width(lh, 0, 0);
@@ -418,7 +420,7 @@ static void on_playlist(lv_event_t* e) {
     lv_obj_set_style_text_font(rhdr, g_cjk_font, 0);
     lv_obj_set_style_text_color(rhdr, lv_color_hex(0xAAAAAA), 0);
 
-    /* ── 曲目列表 (可滚动，flex_grow 占据剩余空间) ── */
+    /* ── Track list (scrollable, flex_grow fills remaining space) ── */
     lv_obj_t* list = lv_obj_create(content);
     lv_obj_set_width(list, LV_PCT(100));
     lv_obj_set_flex_grow(list, 1);
@@ -441,7 +443,7 @@ static void on_playlist(lv_event_t* e) {
         lv_obj_set_style_bg_color(row, lv_color_hex(0xFFFFFF), 0);
         lv_obj_set_style_pad_all(row, 0, 0);
 
-        /* 当前播放项高亮 */
+        /* Highlight the now-playing item */
         if (i == g_podcast_app.model->queue_index) {
             lv_obj_set_style_bg_color(row, lv_color_hex(0xE3F2FD), 0);
         }
@@ -455,7 +457,7 @@ static void on_playlist(lv_event_t* e) {
         lv_obj_add_event_cb(cb, playlist_on_checkbox_changed, LV_EVENT_VALUE_CHANGED, ctx);
         ctx->track_cbs[i] = cb;
 
-        /* 序号 */
+        /* Index */
         char num[12];
         snprintf(num, sizeof(num), "%02d", i + 1);
         lv_obj_t* n = lv_label_create(row);
@@ -464,7 +466,7 @@ static void on_playlist(lv_event_t* e) {
         lv_obj_set_style_text_color(n, lv_color_hex(0x999999), 0);
         lv_obj_set_style_text_font(n, g_cjk_font, 0);
 
-        /* 标题 */
+        /* Title */
         lv_obj_t* title = lv_label_create(row);
         lv_label_set_text(title, t->title);
         lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
@@ -472,7 +474,7 @@ static void on_playlist(lv_event_t* e) {
         lv_obj_set_style_text_font(title, g_cjk_font, 0);
         lv_obj_set_style_text_color(title, lv_color_hex(0x333333), 0);
 
-        /* 时长 — 未知（duration_sec<=0）时不显示，避免 0:00 误导 */
+        /* Duration — hide when unknown (duration_sec<=0) to avoid a misleading 0:00 */
         if (t->duration_sec > 0) {
             char ds[16]; playlist_fmt_time(t->duration_sec, ds, sizeof(ds));
             lv_obj_t* d = lv_label_create(row);
@@ -482,7 +484,7 @@ static void on_playlist(lv_event_t* e) {
             lv_obj_set_style_text_font(d, g_cjk_font, 0);
         }
 
-        /* 底部分隔线 */
+        /* Bottom divider */
         lv_obj_t* line = lv_obj_create(row);
         lv_obj_set_size(line, LV_PCT(100), 1);
         lv_obj_align(line, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -490,7 +492,7 @@ static void on_playlist(lv_event_t* e) {
         lv_obj_set_style_border_width(line, 0, 0);
     }
 
-    /* ── 底部操作栏 ── */
+    /* ── Bottom action bar ── */
     lv_obj_t* bar4 = lv_obj_create(content);
     lv_obj_set_size(bar4, LV_PCT(100), 36);
     lv_obj_set_style_border_width(bar4, 0, 0);
@@ -500,7 +502,7 @@ static void on_playlist(lv_event_t* e) {
     lv_obj_set_flex_align(bar4, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(bar4, 8, 0);
     lv_obj_set_scrollbar_mode(bar4, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(bar4, LV_OBJ_FLAG_HIDDEN);  /* 初始隐藏, 选中后显示 */
+    lv_obj_add_flag(bar4, LV_OBJ_FLAG_HIDDEN);  /* hidden initially, shown once selected */
     ctx->action_bar = bar4;
 
     ctx->sel_label = lv_label_create(bar4);
@@ -526,7 +528,7 @@ static void on_playlist(lv_event_t* e) {
     lv_bottom_sheet_set_height(bs, LV_PCT(80));
 }
 
-// ---- 定时关机 radio 互斥上下文 ----
+// ---- Sleep-timer radio mutual-exclusion context ----
 typedef struct {
     lv_obj_t* cb_time;
     lv_obj_t* cb_tracks;
@@ -598,7 +600,7 @@ static void on_timer(lv_event_t* e) {
     memset(radio_ctx, 0, sizeof(timer_radio_ctx_t));
     radio_ctx->bs = bs;
 
-    // ---- Stop by time (默认选中) ----
+    // ---- Stop by time (selected by default) ----
     lv_obj_t* row_time = lv_obj_create(content);
     lv_obj_remove_style_all(row_time);
     lv_obj_set_size(row_time, LV_PCT(100), LV_SIZE_CONTENT);
@@ -643,7 +645,7 @@ static void on_timer(lv_event_t* e) {
     lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), 0);
     lv_obj_add_event_cb(btn, on_timer_confirm, LV_EVENT_CLICKED, radio_ctx);
 
-    /* 关闭按钮 — 仅关闭弹窗，不设置任何定时停止 */
+    /* Close button — closes the popup only, sets no sleep timer */
     lv_obj_t* btn_close = lv_button_create(content);
     lv_obj_set_size(btn_close, LV_PCT(100), 36);
     lv_obj_set_style_bg_color(btn_close, lv_color_hex(0x9E9E9E), 0);
@@ -664,7 +666,7 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     /* Determine whether we came from a pushed page (channel or recently-played,
      * have user_data) or from the tab bar (no user_data). Only show the back
      * button when navigating from a pushed page so the user can return. */
-    /* 上/下一首重建时保留原返回按钮状态；否则按是否推入页面判断。 */
+    /* On a prev/next rebuild keep the original back-button state; otherwise decide by whether the page was pushed. */
     bool from_channel;
     if (s_track_switch_pending) {
         from_channel = s_player_from_channel;
@@ -747,16 +749,16 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
                       - LV_STATUS_BAR_HEIGHT - LV_PAGE_HEADER_HEIGHT - TAB_BAR_HEIGHT;
     lv_obj_set_height(page.container, container_h);
 
-    // 内容区
+    // Content area
     lv_obj_t* main = page.container;
     lv_obj_set_flex_flow(main, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(main, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_all(main, 0, 0);
-    lv_obj_set_style_pad_bottom(main, 16, 0);   /* 内容整体上移，避免底部按钮与 4-tab 栏重叠 */
+    lv_obj_set_style_pad_bottom(main, 16, 0);   /* shift content up so bottom buttons don't overlap the 4-tab bar */
     lv_obj_set_scrollbar_mode(main, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_scroll_dir(main, LV_DIR_NONE);
 
-    // 封面 60x60
+    // Cover 60x60
     lv_obj_t* cover = lv_obj_create(main);
     lv_obj_set_size(cover, 60, 60);
     lv_obj_set_style_bg_color(cover, lv_color_hex(0x1976D2), 0);
@@ -768,7 +770,7 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     lv_obj_set_style_text_color(ci, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_text_font(ci, g_cjk_font, 0);
 
-    // 歌名 — 固定宽度（与进度条等宽），超长横向循环滚动（同任务下载标题）
+    // Song title — fixed width (same as the progress bar); overlong titles scroll horizontally in a loop (like the download-task title)
     lv_obj_t* tn = NULL;
     {
         lv_point_t tsz;
@@ -781,19 +783,19 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
         lv_obj_set_style_bg_opa(tn_box, LV_OPA_TRANSP, 0);
         lv_obj_set_style_margin_top(tn_box, 8, 0);
         lv_obj_clear_flag(tn_box, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_clear_flag(tn_box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);   /* 裁剪超出的标题文本 */
+        lv_obj_clear_flag(tn_box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);   /* clip overflowing title text */
 
         tn = lv_label_create(tn_box);
         lv_obj_set_style_text_font(tn, g_cjk_font, 0);
         player_set_title(tn, tname);
     }
 
-    // 歌手
+    // Artist
     lv_obj_t* ta = lv_label_create(main);
     lv_label_set_text(ta, tartist);
     lv_obj_set_style_text_color(ta, lv_color_hex(0x888888), 0);
     lv_obj_set_style_text_font(ta, g_cjk_font, 0);
-    lv_obj_set_style_margin_top(ta, -8, 0);   /* 名称以下整体上移 8px（歌手/进度条/时间/按钮随之上移） */
+    lv_obj_set_style_margin_top(ta, -8, 0);   /* shift everything below the title up 8px (artist/bar/time/buttons) */
 
     /* ── PlayerCtx: position polling ────────────────────────────────── */
     PlayerCtx *pctx = (PlayerCtx *)calloc(1, sizeof(PlayerCtx));
@@ -811,13 +813,13 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
          * Actual audio seek would need audio_player support. */
     }
 
-    // 进度条（可拖动 seek）—— 细胶囊轨道（前景/背景等高），圆形把手
+    // Progress bar (draggable seek) — thin capsule track (foreground/background equal height), round knob
     lv_obj_t* pbar = lv_slider_create(main);
-    lv_obj_set_size(pbar, LV_PCT(85), 6);             /* 6px 细轨道：原 12px 的一半 */
-    lv_obj_set_style_pad_hor(pbar, 0, 0);             /* 轨道左右满宽 */
-    lv_obj_set_style_radius(pbar, 3, LV_PART_MAIN);       /* 背景（浅蓝）胶囊 */
-    lv_obj_set_style_radius(pbar, 3, LV_PART_INDICATOR);  /* 前景（深蓝）胶囊，与背景等高 */
-    lv_obj_set_style_pad_all(pbar, 4, LV_PART_KNOB);  /* 把手直径 6→14px（保持原大小） */
+    lv_obj_set_size(pbar, LV_PCT(85), 6);             /* 6px thin track: half the original 12px */
+    lv_obj_set_style_pad_hor(pbar, 0, 0);             /* track spans full width */
+    lv_obj_set_style_radius(pbar, 3, LV_PART_MAIN);       /* background (light blue) capsule */
+    lv_obj_set_style_radius(pbar, 3, LV_PART_INDICATOR);  /* foreground (dark blue) capsule, same height as background */
+    lv_obj_set_style_pad_all(pbar, 4, LV_PART_KNOB);  /* knob diameter 6→14px (keep original size) */
     lv_slider_set_range(pbar, 0, duration > 0 ? duration : 1);
     lv_slider_set_value(pbar, saved_pos, LV_ANIM_OFF);
     pctx->pbar = pbar;
@@ -825,7 +827,7 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     lv_obj_add_event_cb(pbar, on_pbar_value_changed, LV_EVENT_VALUE_CHANGED, pctx);
     lv_obj_add_event_cb(pbar, on_pbar_released,      LV_EVENT_RELEASED,      pctx);
 
-    // 时间
+    // Time
     lv_obj_t* ptime = lv_obj_create(main);
     lv_obj_set_size(ptime, LV_PCT(85), 18);
     lv_obj_set_style_border_width(ptime, 0, 0);
@@ -852,7 +854,7 @@ static lv_obj_t* build_player_page(struct PodcastApp* app, void* user_data) {
     /* Cleanup on page/screen delete */
     lv_obj_add_event_cb(page.screen, player_ctx_cleanup, LV_EVENT_DELETE, pctx);
 
-    // 控制按钮 (5个)
+    // Control buttons (5)
     lv_obj_t* row = lv_obj_create(main);
     lv_obj_set_size(row, LV_PCT(100), 40);
     lv_obj_set_style_border_width(row, 0, 0);
