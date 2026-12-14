@@ -102,7 +102,6 @@ extern "C" { const lv_font_t *g_cjk_font = &s_font_harmony_with_fb; }
 #define LCD_W           240
 #define LCD_H           320
 #define SPI_HOST_ID     SPI2_HOST
-#define SPI_FREQ_HZ     (60 * 1000 * 1000)
 
 /* ---- HW reset (shared GPIO40 for LCD + GT911) ---- */
 static void hw_reset(void)
@@ -118,17 +117,24 @@ static void hw_reset(void)
     vTaskDelay(pdMS_TO_TICKS(50));
 }
 
-/* ---- LVGL display flush callback ---- */
+/* ---- LVGL display flush callback (async) ---- */
 static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
 {
     esp_lcd_panel_handle_t panel = (esp_lcd_panel_handle_t)lv_display_get_user_data(disp);
     int w = area->x2 - area->x1 + 1, h = area->y2 - area->y1 + 1;
 
-    /* RGB565 byte swap — LVGL outputs big-endian, ST7789 SPI expects little-endian */
-    lv_draw_sw_rgb565_swap(px, w * h);
-
+    /* Queue the DMA transfer and return immediately. The panel's SPI driver
+     * calls lvgl_flush_ready_cb when the transfer completes, so the CPU renders
+     * the next band while this one is still on the wire. The display renders
+     * natively in RGB565 swapped byte order, so no per-pixel swap is needed. */
     esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1, area->x1 + w, area->y1 + h, px);
-    lv_display_flush_ready(disp);
+}
+
+/* Invoked by the ST7789 driver when a color transfer finishes (see
+ * nomadcast_display_set_flush_done_cb). Signals LVGL the buffer is free. */
+static void lvgl_flush_ready_cb(void *user_ctx)
+{
+    lv_display_flush_ready((lv_display_t *)user_ctx);
 }
 static void lvgl_tick_cb(void *arg) { lv_tick_inc(1); }
 
@@ -467,6 +473,11 @@ static void lvgl_display_init(esp_lcd_panel_handle_t panel)
     lv_display_t *display = lv_display_create(LCD_W, LCD_H);
     lv_display_set_user_data(display, panel);
     lv_display_set_flush_cb(display, lvgl_flush_cb);
+    /* Render directly in the byte order ST7789 expects (big-endian RGB565) so the
+     * flush callback needs no per-pixel swap, and hand flush_ready to the panel's
+     * async color-transfer-done callback. */
+    lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565_SWAPPED);
+    nomadcast_display_set_flush_done_cb(lvgl_flush_ready_cb, display);
 
     size_t buf_sz = LCD_W * 40 * sizeof(uint16_t); /* RGB565, not LVGL's RGB888 lv_color_t */
     lv_color_t *buf1 = (lv_color_t *)heap_caps_malloc(
@@ -907,7 +918,7 @@ extern "C" void app_main(void)
     ota_init(); /* supervise display/touch and application startup too */
     board_power_init();
     ESP_ERROR_CHECK(usb_storage_init());
-    app.panel = nomadcast_display_init(LCD_W * 20 * 2);
+    app.panel = nomadcast_display_init(LCD_W * 40 * 2);
     ESP_ERROR_CHECK(display_controller_init(app.panel, PIN_BACKLIGHT));
 
     lvgl_display_init(app.panel);

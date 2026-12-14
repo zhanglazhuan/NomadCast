@@ -7,6 +7,29 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+/* Async flush completion: the SPI driver calls on_color_trans_done when a color
+ * transfer finishes. Forward it to the callback registered by the app (which
+ * points it at lv_display_flush_ready) so LVGL can start the next band's render. */
+static nomadcast_flush_done_cb_t s_flush_done_cb;
+static void *s_flush_done_ctx;
+
+static bool lcd_color_trans_done(esp_lcd_panel_io_handle_t io,
+                                 esp_lcd_panel_io_event_data_t *edata,
+                                 void *user_ctx)
+{
+    (void)io;
+    (void)edata;
+    (void)user_ctx;
+    if (s_flush_done_cb) s_flush_done_cb(s_flush_done_ctx);
+    return false;   /* not waking a high-priority task; let the driver finish up */
+}
+
+void nomadcast_display_set_flush_done_cb(nomadcast_flush_done_cb_t cb, void *user_ctx)
+{
+    s_flush_done_cb = cb;
+    s_flush_done_ctx = user_ctx;
+}
+
 void nomadcast_display_power_on(void)
 {
     gpio_config_t cfg = {
@@ -34,8 +57,8 @@ esp_lcd_panel_handle_t nomadcast_display_init(size_t max_transfer_bytes)
 
     esp_lcd_panel_io_spi_config_t io_cfg = {
         .cs_gpio_num = NOMADCAST_PIN_LCD_CS, .dc_gpio_num = NOMADCAST_PIN_LCD_DC,
-        .spi_mode = 0, .pclk_hz = (20 * 1000 * 1000), .trans_queue_depth = 10,
-        .on_color_trans_done = NULL, .user_ctx = NULL,
+        .spi_mode = 0, .pclk_hz = (40 * 1000 * 1000), .trans_queue_depth = 10,
+        .on_color_trans_done = lcd_color_trans_done, .user_ctx = NULL,
         .lcd_cmd_bits = 8, .lcd_param_bits = 8,
         .flags = {0},
     };
