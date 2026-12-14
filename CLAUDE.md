@@ -57,6 +57,41 @@ kept for local MP3/MP4). Fixed by renaming the two symbols inside the archive wi
 on `esp_mp3_dec.c.obj` (the object both defines and references them, so no other object is affected;
 a `.orig` backup sits next to the archive). Re-apply if `vendor/esp-adf` is re-synced upstream.
 
+**Full codec-core symbol rename (vendored binary patch, crash fix)**: the MP3-only rename above
+(`espc_mp3dec_*` + `espc_pvmp3_*`) fixed local-MP3 playback, but the *same* ABI-collision exists for
+every other codec the two frameworks bundle. `libesp_codec.a` (classic ADF core, used by
+`libesp_processing.a`'s `aac_decoder`/`opus_decoder`/`ogg_decoder`/`wav_decoder`/`mp3_decoder` for
+**local** files) and `libesp_audio_codec.a` (used by `esp_aac_dec`/`esp_mp3_dec` for **streamed**
+audio) each compile their own copy of the codec cores — Helix MP3 (`pvmp3_*`), PVMP4 AAC
+(`PVMP4Audio*`), OPUS (`opus_*`), FLAC (`FLAC__*`), Vorbis (`ov_*`), AMR, G711, ADPCM, SBC, LC3 —
+with **different internal struct layouts** (function bodies differ in size, e.g. `PVMP4AudioDecodeFrame`
+0x88d vs 0xb85). The linker bound a classic front-end's calls to the ABI-incompatible core in the
+*other* archive → `StoreProhibited` NULL write and black-screen reboot during playback.
+
+Fixed by renaming **every colliding symbol in `libesp_audio_codec.a`** to an `espc_` prefix, so the
+two archives are fully disjoint. Full scope: **1797 colliding global symbols** across 589 objects,
+verified to leave **0 remaining collisions** and **0 dangling `espc_*` references**.
+
+Procedure (the whole archive in one shot — do NOT use `ar x`+`objcopy`+`ar r` per-member):
+```bash
+TOOLS=$HOME/.espressif/tools/xtensa-esp-elf/esp-13.2.0_20250707/xtensa-esp-elf/bin
+# rename map: 1797 lines of "<sym> espc_<sym>", built from the cross-archive defined-symbol intersection
+$TOOLS/xtensa-esp32s3-elf-objcopy --redefine-syms=rename.map \
+    vendor/esp-adf/components/esp-adf-libs/esp_audio_codec/lib/esp32s3/libesp_audio_codec.a \
+    out.a && mv out.a vendor/esp-adf/components/esp-adf-libs/esp_audio_codec/lib/esp32s3/libesp_audio_codec.a
+```
+**Why not `ar x`/`ar r`:** the archive has three duplicate member basenames (`mdct.c.obj` ×2,
+`cmnMemory.c.obj` ×2, `framing.c.obj` ×2 — FLAC / AAC-enc / LC3 sources share filenames). `ar x`
+clobbers same-named members on extraction and `ar r` can't replace two members with one name, which
+left `espc_mdct_backward` dangling (defined in one `mdct.c.obj`, referenced by `mapping0.c.obj`).
+`objcopy` operating on the archive preserves all 727 members incl. the duplicates.
+
+Backups next to the archive: `.orig` (pre-`mp3dec_*` rename), `.pre_pvmp3_rename.bak` (post-`mp3dec`,
+pre-`pvmp3_*`), `.pre_full_rename.bak` (post-MP3-87, pre-full-rename), `.full_rename.out.bak`
+(= current full-renamed state). Result: classic front-ends bind `libesp_codec.a`'s ABI-correct
+`pvmp3_*`/`PVMP4Audio*`/`opus_*`/`ov_*`; stream front-ends bind `libesp_audio_codec.a`'s `espc_*`.
+Re-apply if `vendor/esp-adf` is re-synced upstream.
+
 ## Directory Structure
 
 ```
