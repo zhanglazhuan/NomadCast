@@ -197,16 +197,23 @@ static lv_obj_t *build_search_page(struct PodcastApp *app, void *user_data) {
     ctx->textarea = ta;
     lv_obj_add_event_cb(ta, on_enter, LV_EVENT_READY, ctx);
 
-    /* History */
+    /* Candidate-panel slot — a transparent 40px spacer reserves the band right
+     * below the search bar. The pinyin candidate bar floats over it, so the
+     * suggestions sit above the history instead of covering it. */
+    lv_obj_t *cand_slot = lv_obj_create(page.container);
+    lv_obj_remove_style_all(cand_slot);
+    lv_obj_set_size(cand_slot, LV_PCT(100), 40);
+
+    /* History — one row only (no wrap): 44px = pad_top(8) + chip(28) + pad_bottom(8).
+     * Extra chips scroll horizontally instead of wrapping into a second row. */
     lv_obj_t *history = lv_obj_create(page.container);
-    lv_obj_set_size(history, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_flex_grow(history, 1);
-    lv_obj_set_flex_flow(history, LV_FLEX_FLOW_ROW_WRAP);
-    lv_obj_set_flex_align(history, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_size(history, LV_PCT(100), 44);
+    lv_obj_set_flex_flow(history, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(history, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
     lv_obj_set_style_border_width(history, 0, 0);
     lv_obj_set_style_pad_all(history, 8, 0);
-    lv_obj_set_style_pad_row(history, 6, 0);
     lv_obj_set_style_pad_column(history, 6, 0);
+    lv_obj_set_scrollbar_mode(history, LV_SCROLLBAR_MODE_OFF);
     ctx->history = history;
 
     int hist_count = podcast_model_get_search_history_count(app);
@@ -246,9 +253,14 @@ static lv_obj_t *build_search_page(struct PodcastApp *app, void *user_data) {
     lv_obj_set_style_text_color(clear_label, lv_color_hex(0x999999), 0);
     lv_obj_set_style_text_font(clear_label, g_cjk_font, 0);
 
-    /* Keyboard (floating, detached from the flex layout to avoid overflow) */
+    /* Keyboard (floating, detached from the flex layout to avoid overflow).
+     * Height reduced to 100px so it ends right below the content above it
+     * (search 44 + candidate 40 + history 44 + clear 40 = 168, starting at
+     * status 24 + header 28 = 52 → content ends at y=220). The default 50%
+     * (160px) keyboard would otherwise cover the history and the clear button. */
     lv_obj_t *kb = lv_keyboard_create(page.screen);
     lv_obj_add_flag(kb, LV_OBJ_FLAG_FLOATING);
+    lv_obj_set_size(kb, LV_PCT(100), 100);
     lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_set_style_pad_all(kb, 0, 0);
 
@@ -263,12 +275,13 @@ static lv_obj_t *build_search_page(struct PodcastApp *app, void *user_data) {
     lv_keyboard_set_textarea(kb, ta);
 
     /* The candidate bar defaults to 5% of screen height and follows the parent
-     * layout → enlarge to 40px and float directly above the keyboard so it stays
-     * readable while typing pinyin (get_cand_panel must be called after set_keyboard). */
+     * layout → enlarge to 40px and float below the search bar (over the reserved
+     * cand_slot), above the one-row history, so pinyin suggestions never cover the
+     * history (get_cand_panel must be called after set_keyboard). */
     lv_obj_t *cand = lv_ime_pinyin_get_cand_panel(ime);
     lv_obj_add_flag(cand, LV_OBJ_FLAG_FLOATING);
     lv_obj_set_size(cand, LV_PCT(100), 40);
-    lv_obj_align_to(cand, kb, LV_ALIGN_OUT_TOP_MID, 0, 0);
+    lv_obj_align(cand, LV_ALIGN_TOP_MID, 0, LV_STATUS_BAR_HEIGHT + LV_PAGE_HEADER_HEIGHT + 44);
 
     /* Change the bottom-left key to "中/EN" and take over the keyboard callback (after set_keyboard, so this callback runs after ime) */
     lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_LOWER, s_kb_map_lc, s_kb_ctrl_lc);

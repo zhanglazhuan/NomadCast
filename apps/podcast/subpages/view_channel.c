@@ -102,16 +102,52 @@ static void on_checkbox_changed(lv_event_t *e) {
     update_sel_label(ctx);
 }
 
+/* Minimum press→release travel (px) below which a release counts as a tap.
+ * Below this a slow drag near the scroll edge never starts a scroll, so LVGL
+ * still reports CLICKED; the distance guard suppresses it. */
+#define CLICK_SLOP_PX       10
+/* A tap landing this soon after the list last scrolled is treated as a scroll
+ * interaction, not a selection. */
+#define SCROLL_STOP_TAP_MS  300
+
+static uint32_t   s_last_scroll_ms = 0;  /* lv_tick_get() of the last scroll */
+static lv_point_t s_press_pt = { 0, 0 }; /* press origin, for the slop guard */
+
+static void on_list_scrolled(lv_event_t *e) {
+    (void)e;
+    s_last_scroll_ms = lv_tick_get();
+}
+
+static void on_track_pressed(lv_event_t *e) {
+    (void)e;
+    lv_indev_t *indev = lv_indev_active();
+    if (indev) lv_indev_get_point(indev, &s_press_pt);
+}
+
 static void on_track_clicked(lv_event_t *e) {
     lv_obj_t *row = lv_event_get_current_target_obj(e);
     ChannelPageCtx *ctx = (ChannelPageCtx *)lv_event_get_user_data(e);
 
-    /* A swipe must not fire the tap handler. gesture_dir catches a flick (incl.
-     * at the scroll edge, where no scroll starts); press_moved catches any
-     * meaningful pointer movement during the press (see view_local.c). */
     lv_indev_t *indev = lv_indev_active();
-    if (indev && (lv_indev_get_gesture_dir(indev) != LV_DIR_NONE ||
-                  lv_indev_get_press_moved(indev)))
+    if (indev) {
+        /* A swipe must not fire the tap handler. gesture_dir catches a flick (incl.
+         * at the scroll edge, where no scroll starts); press_moved catches any
+         * meaningful pointer movement during the press (see view_local.c). */
+        if (lv_indev_get_gesture_dir(indev) != LV_DIR_NONE ||
+            lv_indev_get_press_moved(indev))
+            return;
+
+        /* A press that travelled is a drag, not a tap (see CLICK_SLOP_PX). */
+        lv_point_t p;
+        lv_indev_get_point(indev, &p);
+        int32_t dx = p.x - s_press_pt.x;
+        int32_t dy = p.y - s_press_pt.y;
+        if (dx * dx + dy * dy > CLICK_SLOP_PX * CLICK_SLOP_PX)
+            return;
+    }
+
+    /* Suppress a tap used to stop a scroll (see SCROLL_STOP_TAP_MS). */
+    if (lv_tick_elaps(s_last_scroll_ms) < SCROLL_STOP_TAP_MS)
         return;
 
     podcast_key_t track_id = podcast_ui_get_key(row);
@@ -152,6 +188,7 @@ static lv_obj_t *create_track_row(lv_obj_t *parent, const Episode *track, int in
     lv_obj_set_style_clip_corner(row, true, 0);
     if (!podcast_ui_set_key(row, track->id)) { lv_obj_delete(row); return NULL; }
     lv_obj_add_event_cb(row, on_track_clicked, LV_EVENT_CLICKED, ctx);
+    lv_obj_add_event_cb(row, on_track_pressed, LV_EVENT_PRESSED, NULL);
 
     /* In a NETWORK channel, an already-downloaded episode shows a green check
      * instead of a selectable checkbox — re-downloading is pointless, and the
@@ -904,6 +941,8 @@ static lv_obj_t *build_channel_page(struct PodcastApp *app, void *user_data) {
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+    /* Track the last scroll time so a scroll-stopping tap isn't taken for a click. */
+    lv_obj_add_event_cb(list, on_list_scrolled, LV_EVENT_SCROLL, NULL);
     ctx->list_container = list;
 
     /* ── Bottom action bar (floating over list) ── */

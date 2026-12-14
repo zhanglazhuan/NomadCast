@@ -75,6 +75,8 @@ static lv_obj_t* build_loading(lv_obj_t* parent);
 static void build_online_content(NetworkPageCtx* ctx, lv_obj_t* parent);
 static void build_error(lv_obj_t* parent, const char* msg, NetworkPage* np);
 static void on_card_clicked(lv_event_t* e);
+static void on_card_pressed(lv_event_t* e);
+static void on_list_scrolled(lv_event_t* e);
 
 /* ── Fetch trigger (one-shot timer) — calls blocking HTTP fetch ───────── */
 
@@ -292,6 +294,7 @@ static void build_card_chunk_cb(lv_timer_t *timer) {
     for (int i = bc->next; i < end; i++) {
         lv_obj_t *card = lv_channel_card_create(bc->row, bc->albums[i]);
         lv_obj_add_event_cb(card, on_card_clicked, LV_EVENT_SHORT_CLICKED, NULL);
+        lv_obj_add_event_cb(card, on_card_pressed, LV_EVENT_PRESSED, NULL);
     }
     bc->next = end;
 
@@ -467,6 +470,8 @@ static void build_online_content(NetworkPageCtx* ctx, lv_obj_t* parent) {
     ctx->content = lv_obj_create(parent);
     lv_obj_set_size(ctx->content, LV_PCT(100), LV_PCT(100));
     lv_obj_set_flex_grow(ctx->content, 1);
+    /* Track the last scroll time so a momentum-stop tap isn't taken for a click. */
+    lv_obj_add_event_cb(ctx->content, on_list_scrolled, LV_EVENT_SCROLL, NULL);
 
     /* Restore the last category and scroll position (kept within the session) */
     PodcastModel *m = g_podcast_app.model;
@@ -498,16 +503,52 @@ static void on_forward_clicked(lv_event_t* e) {
 
 /* ── Click handling ───────────────────────────────────────────────────── */
 
+/* Minimum press→release travel (px) below which a release counts as a tap.
+ * Below this a slow drag near the scroll edge never starts a scroll, so LVGL
+ * still reports SHORT_CLICKED; the distance guard suppresses it. */
+#define CLICK_SLOP_PX       10
+/* A tap landing this soon after the list last scrolled is a momentum-stop
+ * tap (user taps to halt a fling), not a selection. */
+#define SCROLL_STOP_TAP_MS  300
+
+static uint32_t   s_last_scroll_ms = 0;  /* lv_tick_get() of the last scroll */
+static lv_point_t s_press_pt = { 0, 0 }; /* press origin, for the slop guard */
+
+static void on_list_scrolled(lv_event_t* e) {
+    (void)e;
+    s_last_scroll_ms = lv_tick_get();
+}
+
+static void on_card_pressed(lv_event_t* e) {
+    (void)e;
+    lv_indev_t *indev = lv_indev_active();
+    if (indev) lv_indev_get_point(indev, &s_press_pt);
+}
+
 static void on_card_clicked(lv_event_t* e) {
     lv_obj_t* card = lv_event_get_current_target_obj(e);
 
-    /* A swipe must not fire the tap handler. At the scroll edge LVGL can't
-     * start a scroll (scroll_obj stays NULL), so the release is still reported
-     * as SHORT_CLICKED; gesture_dir disambiguates a flick, and press_moved
-     * catches any meaningful pointer movement during the press. */
     lv_indev_t *indev = lv_indev_active();
-    if (indev && (lv_indev_get_gesture_dir(indev) != LV_DIR_NONE ||
-                  lv_indev_get_press_moved(indev)))
+    if (indev) {
+        /* A swipe must not fire the tap handler. At the scroll edge LVGL can't
+         * start a scroll (scroll_obj stays NULL), so the release is still
+         * reported as SHORT_CLICKED; gesture_dir disambiguates a flick, and
+         * press_moved catches any meaningful pointer movement during the press. */
+        if (lv_indev_get_gesture_dir(indev) != LV_DIR_NONE ||
+            lv_indev_get_press_moved(indev))
+            return;
+
+        /* A press that travelled is a drag, not a tap (see CLICK_SLOP_PX). */
+        lv_point_t p;
+        lv_indev_get_point(indev, &p);
+        int32_t dx = p.x - s_press_pt.x;
+        int32_t dy = p.y - s_press_pt.y;
+        if (dx * dx + dy * dy > CLICK_SLOP_PX * CLICK_SLOP_PX)
+            return;
+    }
+
+    /* Suppress a tap used to stop a momentum scroll (see SCROLL_STOP_TAP_MS). */
+    if (lv_tick_elaps(s_last_scroll_ms) < SCROLL_STOP_TAP_MS)
         return;
 
     podcast_key_t channel_id = podcast_ui_get_key(card);
