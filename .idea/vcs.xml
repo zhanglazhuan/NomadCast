@@ -4,5 +4,7 @@
     <mapping directory="$PROJECT_DIR$" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/server" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/vendor/esp-adf" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/vendor/esp-adf/components/esp-adf-libs" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/vendor/esp-adf/components/esp-sr" vcs="Git" />
   </component>
 </project>
