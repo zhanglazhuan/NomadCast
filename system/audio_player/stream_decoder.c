@@ -164,6 +164,7 @@ static esp_err_t open_decoder(stream_dec_ctx_t *ctx) {
  * written (>= 0). */
 static int feed_decode(audio_element_handle_t self, stream_dec_ctx_t *ctx) {
     int produced = 0;
+    int drops = 0;   /* bytes dropped this call while resyncing a bad stream */
     esp_audio_simple_dec_raw_t raw = {
         .buffer = ctx->in,
         .len = (uint32_t)ctx->in_len,
@@ -193,8 +194,15 @@ static int feed_decode(audio_element_handle_t self, stream_dec_ctx_t *ctx) {
 
         if (rc != ESP_AUDIO_ERR_OK) {
             /* Parse/decode error on a noisy stream — drop one byte and let the
-             * parser resync, so a single bad chunk cannot stall us. */
-            ESP_LOGW(TAG, "decode error %d (dropping byte)", (int)rc);
+             * parser resync, so a single bad chunk cannot stall us.  Bound the
+             * per-call drop count and log only once: an unparseable stream (or
+             * an HTTP error body fed as if it were audio) would otherwise spin
+             * here dropping one byte + logging every iteration, starving the
+             * decoder task and tripping the task watchdog. */
+            if (drops == 0)
+                ESP_LOGW(TAG, "decode error %d (resyncing by dropping bytes)", (int)rc);
+            if (++drops >= 64)
+                break;  /* give up this pass — caller reads more, watchdog is fed */
             raw.buffer++;
             raw.len--;
             continue;

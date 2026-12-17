@@ -117,7 +117,6 @@ typedef struct {
     int speaker_volume;
     int headphone_volume;
     bool output_headphone;
-    QueueHandle_t headphone_queue;
     int headphone_last_level;
     int headphone_candidate;
     int64_t headphone_changed_us;
@@ -224,6 +223,15 @@ static audio_element_handle_t create_decoder(void) {
  * while ADF keeps the requested byte_pos, producing duplicated/wrong audio.
  * Reject that reconnect so the caller can surface a stream failure instead of
  * silently pretending that resume succeeded. */
+
+/* Minimum interval between live-HLS playlist re-fetches.  A live m3u8 without
+ * ENDLIST is re-polled when the current snapshot is exhausted; if the upstream
+ * hasn't published a new segment yet, an unthrottled loop re-fetches the same
+ * (fully-played) playlist every few tens of ms — hammering the proxy and
+ * spinning the reader task with no audio. */
+#define LIVE_REFETCH_MIN_INTERVAL_US (500 * 1000)
+static int64_t s_last_live_refetch_us = 0;
+
 static int http_stream_event_handler(http_stream_event_msg_t *msg) {
     if (!msg || !msg->el)
         return 0;
@@ -250,6 +258,14 @@ static int http_stream_event_handler(http_stream_event_msg_t *msg) {
         return http_stream_next_track(msg->el);
     }
     if (msg->event_id == HTTP_STREAM_FINISH_PLAYLIST) {
+        /* Poll the live playlist for a fresh snapshot, but rate-limit it: the
+         * upstream may not have a new segment yet, and spinning here would
+         * hammer the proxy while producing no audio. */
+        int64_t now = esp_timer_get_time();
+        int64_t wait_us = LIVE_REFETCH_MIN_INTERVAL_US - (now - s_last_live_refetch_us);
+        if (s_last_live_refetch_us != 0 && wait_us > 0)
+            vTaskDelay(pdMS_TO_TICKS((wait_us + 999) / 1000));
+        s_last_live_refetch_us = esp_timer_get_time();
         return http_stream_fetch_again(msg->el);
     }
 
@@ -577,18 +593,15 @@ static void hp_apply_routing(int level) {
     ESP_LOGI(TAG, "headphone %s → speaker %s", level ? "INSERTED" : "REMOVED", level ? "OFF" : "ON");
 }
 
-static void IRAM_ATTR hp_isr_handler(void *arg) {
-    uint32_t pin = (uint32_t)(uintptr_t)arg;
-    xQueueSendFromISR(s_audio_player_ctx.headphone_queue, &pin, NULL);
-}
-
-/* Debounce on the owner task; no separate task can change codec/player state. */
+/* Headphone detection is polled from audio_player_process() (the owner task),
+ * never edge-interrupt driven.  GPIO14 (HP_DETECT) sits directly adjacent to
+ * the I2S BCLK/MCLK pins (GPIO12/13); once those clocks start running during
+ * playback, capacitive crosstalk couples onto the detect line and re-fires an
+ * ANYEDGE interrupt at the clock rate, starving CPU0's tick interrupt and
+ * tripping the interrupt watchdog (black-screen reboot on play).  Polling with
+ * debounce makes the line immune to that storm: transient edges never settle
+ * for HP_DEBOUNCE_MS, so no routing change is applied. */
 static void hp_detect_process(void) {
-    if (!s_audio_player_ctx.headphone_queue)
-        return;
-    uint32_t pin;
-    while (xQueueReceive(s_audio_player_ctx.headphone_queue, &pin, 0) == pdTRUE) {
-    }
     int64_t now = esp_timer_get_time();
     int level = gpio_get_level(PIN_HP_DET);
     if (level != s_audio_player_ctx.headphone_candidate) {
@@ -604,15 +617,19 @@ static void hp_detect_process(void) {
 }
 
 void audio_player_headphone_detect_init(void) {
-    if (s_audio_player_ctx.headphone_queue)
+    static bool initialized = false;
+    if (initialized)
         return;
+    initialized = true;
     /* Amp/codec routing is owned by audio_player_process(). */
     gpio_config_t amp = {.pin_bit_mask = BIT64(PIN_AP_EN), .mode = GPIO_MODE_OUTPUT};
     gpio_config(&amp);
 
-    /* Headphone detect: input, both edges, floating (board has its own pull). */
+    /* Headphone detect: plain polled input, NO edge interrupt (see
+     * hp_detect_process for why).  Keep the pin floating — the board carries
+     * its own pull, and the boot-time routing ("REMOVED" = LOW) depends on it. */
     gpio_config_t hp = {
-        .intr_type = GPIO_INTR_ANYEDGE,
+        .intr_type = GPIO_INTR_DISABLE,
         .mode = GPIO_MODE_INPUT,
         .pin_bit_mask = BIT64(PIN_HP_DET),
         .pull_up_en = GPIO_PULLUP_DISABLE,
@@ -620,23 +637,10 @@ void audio_player_headphone_detect_init(void) {
     };
     gpio_config(&hp);
 
-    s_audio_player_ctx.headphone_queue = xQueueCreate(4, sizeof(uint32_t));
-    if (!s_audio_player_ctx.headphone_queue) {
-        ESP_LOGE(TAG, "headphone detect: queue alloc failed");
-        return;
-    }
-
-    /* Shared ISR service — GT911 already installs it; tolerate that. */
-    esp_err_t e = gpio_install_isr_service(0);
-    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "headphone detect: ISR service failed: %s", esp_err_to_name(e));
-    }
-    gpio_isr_handler_add(PIN_HP_DET, hp_isr_handler, (void *)(uintptr_t)PIN_HP_DET);
-
     s_audio_player_ctx.headphone_candidate = gpio_get_level(PIN_HP_DET);
     s_audio_player_ctx.headphone_changed_us = esp_timer_get_time();
     s_audio_player_ctx.headphone_ready_us = s_audio_player_ctx.headphone_changed_us + 1500000;
-    ESP_LOGI(TAG, "headphone detect ready (GPIO%d → amp GPIO%d)", PIN_HP_DET, PIN_AP_EN);
+    ESP_LOGI(TAG, "headphone detect ready (GPIO%d polled → amp GPIO%d)", PIN_HP_DET, PIN_AP_EN);
 }
 
 /* ── Helpers ──────────────────────────────────────────────────────────── */
@@ -1134,8 +1138,12 @@ void audio_player_process(void) {
             message.cmd == AEL_MSG_CMD_REPORT_STATUS) {
             int status = (int)(intptr_t)message.data;
             if (status >= AEL_STATUS_ERROR_OPEN && status <= AEL_STATUS_ERROR_UNKNOWN) {
+                /* The stream died (e.g. a prolonged CDN/network outage).  Release
+                 * instead of stop(): capture_position() saves the true resume
+                 * offset first, so the next play resumes where the episode
+                 * stopped instead of restarting from the beginning. */
                 ESP_LOGE(TAG, "M4A pipeline failed, status=%d", status);
-                audio_player_stop();
+                audio_player_release();
                 return;
             }
         }
@@ -1215,6 +1223,7 @@ bool audio_player_play(const char *url) {
     }
 
     pipeline_teardown();
+    s_last_live_refetch_us = 0;   /* a fresh stream's first live re-fetch is immediate */
     s_audio_player_ctx.released = false;
     s_audio_player_ctx.resume_sec = 0;
     s_audio_player_ctx.resume_byte = 0;

@@ -58,6 +58,13 @@ static void ctl_sleep_timer_cb(lv_timer_t *t);
  * retries the fetch. */
 #define RSS_BLACKLIST_TTL_US  (60 * 1000000LL)
 
+/* Auto-advance end-detection slack (seconds).  A genuine natural end lands the
+ * I2S position within this many seconds of the decoder-reported duration.  A
+ * mid-stream network stall that exhausts the retry budget also tears the
+ * pipeline down, but its position stops far short of the duration — so anything
+ * more than this far from the end is treated as a failure, not an episode end. */
+#define PODCAST_END_SLACK_SEC 5
+
 /* ── Download worker state ──────────────────────────────────────────── */
 typedef struct {
     TaskHandle_t      task_handle;
@@ -1662,6 +1669,12 @@ void podcast_controller_poll(struct PodcastApp *app) {
     PodcastCtrlCtx *ctx = ctl_ctx(app);
     if (!ctx) return;
 
+    /* Force finish detection.  get_position_sec() flips the pipeline's `playing`
+     * flag false once the I2S sink reaches FINISHED/STOPPED/ERROR.  The player
+     * page's own position timer does the same while visible, but auto-advance
+     * must also fire when the user is on another page (or the screen is off). */
+    hal_audio_get_position_sec();
+
     bool now_playing = hal_audio_is_playing();
     bool ended = ctx->sleep_was_playing && !now_playing;   /* true→false edge */
     ctx->sleep_was_playing = now_playing;
@@ -1681,8 +1694,27 @@ void podcast_controller_poll(struct PodcastApp *app) {
      * being mistaken for the previous track ending. */
     if (!ended || !podcast_model_is_playing(app)) return;
 
+    /* Discriminate a genuine end from a mid-stream failure.  A long network
+     * stall exhausts the EAGAIN retry budget in http_source_read(), which then
+     * returns -1 and tears the pipeline down — i2s reaches FINISHED and
+     * playing flips false, indistinguishable from a real end at the i2s-state
+     * level.  The position, however, stops far short of the real duration.  Only
+     * advance when the stream actually reached the end; otherwise just stop so
+     * the user can see the episode did not finish. */
+    {
+        int dur = hal_audio_get_duration_sec();
+        int pos = hal_audio_get_position_sec();
+        if (dur > 0 && pos < dur - PODCAST_END_SLACK_SEC) {
+            ESP_LOGW(TAG, "ended early (pos=%ds < dur=%ds) — stopping, no auto-advance", pos, dur);
+            podcast_model_set_playing(app, false);
+            return;
+        }
+    }
+
+    /* BY_TRACKS: bounded auto-advance — the finished episode counts down, and a
+     * remaining count of 0 means "stop after this one". */
     if (ctx->sleep_mode == PODCAST_SLEEP_BY_TRACKS && ctx->sleep_tracks_left > 0) {
-        ctx->sleep_tracks_left--;              /* the current episode finished */
+        ctx->sleep_tracks_left--;
         if (ctx->sleep_tracks_left > 0) {
             podcast_key_t eid = podcast_model_queue_next(app);
             if (podcast_key_valid(eid)) {
@@ -1696,7 +1728,18 @@ void podcast_controller_poll(struct PodcastApp *app) {
         return;
     }
 
-    /* No auto-advance: a natural end just stops (BY_TIME track ended early). */
+    /* Auto-advance: play the next episode in the current queue (the channel's
+     * sort order, or the "play selected" selection).  This is the default mode —
+     * and also a BY_TIME timer whose deadline has not yet been reached. */
+    {
+        podcast_key_t eid = podcast_model_queue_next(app);
+        if (podcast_key_valid(eid)) {
+            podcast_controller_play_episode(app, eid);
+            return;
+        }
+    }
+
+    /* Queue tail (nothing left to advance to): stop. */
     podcast_model_set_playing(app, false);
     if (ctx->sleep_mode == PODCAST_SLEEP_BY_TIME)
         ctx->sleep_mode = PODCAST_SLEEP_OFF;

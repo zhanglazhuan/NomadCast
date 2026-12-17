@@ -7,6 +7,11 @@
 #include <strings.h>
 
 static const char *TAG = "m4a_http";
+
+/* Number of extra read attempts after a transport timeout (EAGAIN) before the
+ * stream is declared dead.  Each attempt blocks a further `timeout_ms` (5s),
+ * so this tolerates a brief CDN/WiFi stall without stopping the episode. */
+#define HTTP_READ_STALL_RETRIES 12
 static bool cancelled(http_source_ctx_t *ctx) { return ctx->cancelled && ctx->cancelled(ctx->cancel_arg); }
 
 static esp_err_t on_http_event(esp_http_client_event_t *event) {
@@ -121,9 +126,39 @@ int http_source_read(void *buffer, uint32_t size, void *opaque) {
         if (ctx->size_known && wanted > ctx->total_size - ctx->position)
             wanted = ctx->total_size - ctx->position;
         int n = esp_http_client_read(ctx->client, (char *)buffer + received, wanted);
-        if (n < 0 || (n == 0 && (!esp_http_client_is_complete_data_received(ctx->client) ||
-                                 (ctx->size_known && ctx->position < ctx->total_size)))) {
-            ESP_LOGE(TAG, "Read failed/truncated at offset=%" PRIu32, ctx->position);
+        if (n == -ESP_ERR_HTTP_EAGAIN) {
+            /* Transient stall — the TLS transport timed out (EAGAIN) with the
+             * connection still open.  esp_http_client_read() reports this as a
+             * NEGATIVE return (-ESP_ERR_HTTP_EAGAIN), not 0, so it would
+             * otherwise fall into the fatal "Read error" branch below.  Re-read
+             * a bounded number of times instead of tearing the pipeline down:
+             * a brief CDN/WiFi stall then just goes silent for a few seconds
+             * and resumes, rather than stopping the episode mid-play. */
+            int stall;
+            for (stall = 0; stall < HTTP_READ_STALL_RETRIES; ++stall) {
+                if (cancelled(ctx))
+                    return -1;
+                n = esp_http_client_read(ctx->client, (char *)buffer + received, wanted);
+                if (n != -ESP_ERR_HTTP_EAGAIN)
+                    break;   /* data arrived, a real error, or clean EOF */
+            }
+            if (n == -ESP_ERR_HTTP_EAGAIN) {
+                ESP_LOGW(TAG, "Read stalled (timeout) at offset=%" PRIu32 " after %d retries",
+                         ctx->position, HTTP_READ_STALL_RETRIES);
+                ctx->failed = true;
+                return -1;
+            }
+        }
+        if (n < 0) {
+            ESP_LOGE(TAG, "Read error at offset=%" PRIu32, ctx->position);
+            ctx->failed = true;
+            return -1;
+        }
+        if (n == 0 && !esp_http_client_is_complete_data_received(ctx->client)) {
+            /* Server signalled EOF before Content-Length was reached — a
+             * truncated response.  This is not a transient stall; fail so the
+             * caller can decide whether to reconnect. */
+            ESP_LOGE(TAG, "Read truncated at offset=%" PRIu32, ctx->position);
             ctx->failed = true;
             return -1;
         }
