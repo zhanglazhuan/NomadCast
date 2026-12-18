@@ -65,6 +65,16 @@ static void ctl_sleep_timer_cb(lv_timer_t *t);
  * more than this far from the end is treated as a failure, not an episode end. */
 #define PODCAST_END_SLACK_SEC 5
 
+/* Auto-reconnect after a mid-stream network failure.  A prolonged outage
+ * exhausts the HTTP stall retries in http_source.c and tears the pipeline down
+ * part-way through an episode; instead of stopping, the player reconnects and
+ * resumes from the saved position.  Bounded attempts + a backoff interval keep
+ * a dead server from spinning the poll (which runs every 500 ms) in a tight
+ * loop, and a stretch of successful playback resets the budget. */
+#define AUTO_RECONNECT_MAX_ATTEMPTS   8
+#define AUTO_RECONNECT_INTERVAL_US    (5 * 1000000LL)
+#define AUTO_RECONNECT_OK_US          (15 * 1000000LL)
+
 /* ── Download worker state ──────────────────────────────────────────── */
 typedef struct {
     TaskHandle_t      task_handle;
@@ -128,6 +138,10 @@ typedef struct PodcastCtrlCtx {
     int64_t       sleep_deadline_us;     /* BY_TIME: absolute esp_timer deadline */
     bool          sleep_was_playing;     /* edge detection for natural end */
     lv_timer_t   *sleep_timer;           /* periodic owner-task poll */
+    /* Auto-reconnect (mid-stream network failure) */
+    int           auto_retry_count;      /* consecutive reconnect attempts */
+    int64_t       auto_retry_at_us;      /* last attempt (backoff) */
+    int64_t       auto_retry_ok_since_us;/* when the current stream began playing */
 } PodcastCtrlCtx;
 
 static _Atomic bool s_storage_suspended;
@@ -1664,6 +1678,37 @@ local_content_state_t podcast_controller_check_local_content(struct PodcastApp *
     return sd ? (has ? LOCAL_HAS_CONTENT : LOCAL_NO_CONTENT) : LOCAL_SD_MISSING;
 }
 
+/* Mid-stream network failure: reconnect and resume from the saved position,
+ * rather than stopping and forcing the user to press play again.  Bounded so a
+ * persistent outage eventually gives up instead of reconnecting forever. */
+static void podcast_controller_auto_reconnect(struct PodcastApp *app) {
+    PodcastCtrlCtx *ctx = ctl_ctx(app);
+    if (!ctx) return;
+
+    podcast_key_t eid = podcast_model_queue_current(app);
+    if (!podcast_key_valid(eid)) {
+        podcast_model_set_playing(app, false);
+        return;
+    }
+
+    if (ctx->auto_retry_count >= AUTO_RECONNECT_MAX_ATTEMPTS) {
+        ESP_LOGW(TAG, "auto-reconnect: giving up after %d attempts", ctx->auto_retry_count);
+        ctx->auto_retry_count = 0;   /* a fresh user play gets a full budget again */
+        podcast_model_set_playing(app, false);
+        return;
+    }
+
+    int64_t now = esp_timer_get_time();
+    if (now - ctx->auto_retry_at_us < AUTO_RECONNECT_INTERVAL_US)
+        return;   /* still backing off — the poll re-enters shortly */
+
+    ctx->auto_retry_at_us = now;
+    ctx->auto_retry_count++;
+    ESP_LOGI(TAG, "auto-reconnect %d/%d (network dropped mid-episode)",
+             ctx->auto_retry_count, AUTO_RECONNECT_MAX_ATTEMPTS);
+    podcast_controller_play_episode(app, eid);
+}
+
 void podcast_controller_poll(struct PodcastApp *app) {
     if (!app) return;
     PodcastCtrlCtx *ctx = ctl_ctx(app);
@@ -1676,8 +1721,22 @@ void podcast_controller_poll(struct PodcastApp *app) {
     hal_audio_get_position_sec();
 
     bool now_playing = hal_audio_is_playing();
-    bool ended = ctx->sleep_was_playing && !now_playing;   /* true→false edge */
+    bool was_playing = ctx->sleep_was_playing;
+    bool ended = was_playing && !now_playing;   /* true→false edge */
     ctx->sleep_was_playing = now_playing;
+
+    /* Reset the auto-reconnect budget once playback holds long enough that the
+     * network has clearly recovered.  A fresh play/resume (false→true edge)
+     * restarts the window; after AUTO_RECONNECT_OK_US of continuous playback the
+     * consecutive-failure counter clears. */
+    if (now_playing) {
+        if (!was_playing) {
+            ctx->auto_retry_ok_since_us = esp_timer_get_time();
+        } else if (ctx->auto_retry_count > 0 &&
+                   esp_timer_get_time() - ctx->auto_retry_ok_since_us >= AUTO_RECONNECT_OK_US) {
+            ctx->auto_retry_count = 0;
+        }
+    }
 
     /* BY_TIME: the clock ran out while audio was still running. */
     if (ctx->sleep_mode == PODCAST_SLEEP_BY_TIME &&
@@ -1698,15 +1757,15 @@ void podcast_controller_poll(struct PodcastApp *app) {
      * stall exhausts the EAGAIN retry budget in http_source_read(), which then
      * returns -1 and tears the pipeline down — i2s reaches FINISHED and
      * playing flips false, indistinguishable from a real end at the i2s-state
-     * level.  The position, however, stops far short of the real duration.  Only
-     * advance when the stream actually reached the end; otherwise just stop so
-     * the user can see the episode did not finish. */
+     * level.  The position, however, stops far short of the real duration.
+     * A real end advances to the next episode; a mid-stream failure reconnects
+     * and resumes (with a bounded retry budget) instead of stopping. */
     {
         int dur = hal_audio_get_duration_sec();
         int pos = hal_audio_get_position_sec();
         if (dur > 0 && pos < dur - PODCAST_END_SLACK_SEC) {
-            ESP_LOGW(TAG, "ended early (pos=%ds < dur=%ds) — stopping, no auto-advance", pos, dur);
-            podcast_model_set_playing(app, false);
+            ESP_LOGW(TAG, "ended early (pos=%ds < dur=%ds) — reconnecting", pos, dur);
+            podcast_controller_auto_reconnect(app);
             return;
         }
     }
